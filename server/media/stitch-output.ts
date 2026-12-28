@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import path from 'node:path';
 import { runCommand } from '../child-processes.ts';
-import { copyFile, link, lstat, mkdtemp, rename, unlink } from '../projects/project-files.ts';
+import { copyFile, link, lstat, mkdtemp, readdir, rename, rm, rmdir, unlink } from '../projects/project-files.ts';
 
 const key = 'opentv_srt_v1';
 
@@ -44,7 +44,37 @@ export class SubtitleRestoreError extends AggregateError {}
 // Move the original inode out of staging so those writes remain recoverable.
 async function keepSubtitle(source: string) {
   const recovery = await mkdtemp(path.join(path.dirname(path.dirname(source)), '.opentv-recovery-'));
-  await rename(source, path.join(recovery, path.basename(source)));
+  try {
+    await rename(source, path.join(recovery, path.basename(source)));
+  } catch (error) {
+    try {
+      await rmdir(recovery);
+    } catch {
+      // fail-open: preserve the original rename error if removing the empty recovery directory fails.
+    }
+    throw error;
+  }
+}
+
+// Remove temporary media from staging while keeping preserved subtitle inodes intact.
+async function pruneStaging(stagingDir: string, keep: ReadonlySet<string>, outputDir: string) {
+  const rel = path.relative(path.resolve(stagingDir), path.resolve(outputDir));
+  if (!rel || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))) return;
+  let entries: string[];
+  try {
+    entries = await readdir(stagingDir);
+  } catch {
+    // fail-open: leave staging intact if its contents cannot be listed.
+    return;
+  }
+  for (const entry of entries) {
+    if (keep.has(entry)) continue;
+    try {
+      await rm(path.join(stagingDir, entry), { recursive: true, force: true });
+    } catch {
+      // fail-open: continue removing remaining temporary media when one entry cannot be deleted.
+    }
+  }
 }
 
 // Both paths refuse an occupied destination. Only a hard link keeps an
@@ -91,7 +121,8 @@ export async function publishStitch(
     await pending;
     signal?.throwIfAborted();
     const srt = outputPath.replace(/\.mp4$/i, '.srt');
-    const backup = path.join(path.dirname(stagedMovie), 'previous.srt');
+    const stagingDir = path.dirname(stagedMovie);
+    const backup = path.join(stagingDir, 'previous.srt');
     const retire = !stagedSrt && srt !== outputPath && await generatedSidecar(outputPath, srt, ffprobe, signal);
     const installedTag = stagedSrt && await fingerprint(stagedSrt);
     let moved = false;
@@ -122,6 +153,12 @@ export async function publishStitch(
         if (installed && stagedSrt) await withdrawSubtitle(srt, stagedSrt, installedTag);
         if (moved) await restoreSubtitle(backup, srt);
       } catch (restoreError) {
+        const keep = new Set<string>();
+        if (moved) keep.add(path.basename(backup));
+        if (installed && stagedSrt && path.resolve(path.dirname(stagedSrt)) === path.resolve(stagingDir)) {
+          keep.add(path.basename(stagedSrt));
+        }
+        if (keep.size > 0) await pruneStaging(stagingDir, keep, path.dirname(outputPath));
         throw new SubtitleRestoreError([error, restoreError], 'Could not restore subtitles from staging');
       }
       throw error;
@@ -140,6 +177,7 @@ export async function publishStitch(
       try {
         await keepSubtitle(backup);
       } catch {
+        await pruneStaging(stagingDir, new Set([path.basename(backup)]), path.dirname(outputPath));
         return 'keep-staging';
       }
     }

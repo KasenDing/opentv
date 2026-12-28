@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import fs, { copyFile, lstat, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after, before, test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { resolveMediaBinaries, stitchClips, videoEncoderArgs, type StitchOptions } from '../server/media/ffmpeg.ts';
-import { publishStitch, SubtitleRestoreError } from '../server/media/stitch-output.ts';
+import { publishStitch, sidecarMetadata, SubtitleRestoreError } from '../server/media/stitch-output.ts';
 
 const exec = promisify(execFile);
 const tools = await resolveMediaBinaries();
@@ -426,3 +428,215 @@ test('a save at staging cleanup still reaches the retired file', { skip: missing
   assert.ok(recovery);
   assert.equal(await readFile(path.join(dir, recovery, 'previous.srt'), 'utf8'), 'Saved during cleanup');
 });
+
+function mockFfprobeTag(t: TestContext, probeBin: string, tag: string) {
+  const realSpawn = childProcess.spawn;
+  const mock = t.mock.method(childProcess, 'spawn', ((file: string, ...rest: unknown[]) => {
+    if (file !== probeBin) return (realSpawn as (...args: unknown[]) => ChildProcess)(file, ...rest);
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      stdout,
+      stderr,
+      pid: undefined,
+      exitCode: null,
+      signalCode: null,
+      kill: () => true,
+    }) as unknown as ChildProcess;
+    queueMicrotask(() => {
+      stdout.end(JSON.stringify({ format: { tags: { opentv_srt_v1: tag } } }));
+      stderr.end();
+      child.emit('close', 0);
+    });
+    return child;
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
+
+test('captionless publication removes unrelated staged files when recovery dir hits ENOSPC', async t => {
+  const workDir = await mkdtemp(path.join(dir, 'enospc-unit-'));
+  const outputPath = path.join(workDir, 'scene.mp4');
+  const srtPath = path.join(workDir, 'scene.srt');
+  await writeFile(outputPath, 'old-movie');
+  await writeFile(srtPath, '1\n00:00:00,000 --> 00:00:01,000\nOriginal caption\n');
+  const metaArgs = await sidecarMetadata(srtPath);
+  const tag = metaArgs.at(-1)?.replace(/^opentv_srt_v1=/, '');
+  assert.ok(tag);
+
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const stagedMovie = path.join(staging, 'final.mp4');
+  await writeFile(stagedMovie, 'new-movie-bytes');
+  await writeFile(path.join(staging, 'seg-000.mp4'), 'segment-media');
+  await writeFile(path.join(staging, 'concat.txt'), "file 'seg-000.mp4'\n");
+  await writeFile(path.join(staging, 'stitched-video.mp4'), 'stitched-media');
+  await mkdir(path.join(staging, 'frames'));
+  await writeFile(path.join(staging, 'frames', '001.png'), 'frame-bytes');
+
+  const editor = await fs.open(srtPath, 'r+');
+  t.after(() => editor.close());
+
+  const fakeProbe = 'fake-ffprobe-enospc';
+  mockFfprobeTag(t, fakeProbe, tag);
+
+  const realMkdtemp = fs.mkdtemp;
+  const mkdtempMock = t.mock.method(fs, 'mkdtemp', async (prefix: string, options?: Parameters<typeof fs.mkdtemp>[1]) => {
+    if (path.basename(prefix).startsWith('.opentv-recovery-')) {
+      throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+    }
+    return realMkdtemp(prefix, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mkdtempMock.mock.restore(); syncBuiltinESMExports(); });
+
+  const publication = await publishStitch(stagedMovie, outputPath, undefined, fakeProbe);
+  assert.equal(publication, 'keep-staging');
+  assert.equal(await readFile(outputPath, 'utf8'), 'new-movie-bytes');
+  assert.equal(existsSync(srtPath), false);
+  assert.deepEqual(readdirSync(staging), ['previous.srt']);
+  assert.equal(readdirSync(workDir).some(entry => entry.startsWith('.opentv-recovery-')), false);
+
+  await editor.truncate();
+  await editor.write('Translation saved through open editor', 0);
+  await editor.sync();
+  assert.equal(await readFile(path.join(staging, 'previous.srt'), 'utf8'), 'Translation saved through open editor');
+});
+
+test('failed rollback cleans unrelated staged media while preserving uncertain subtitles', async t => {
+  const workDir = await mkdtemp(path.join(dir, 'rollback-prune-'));
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const staged = path.join(staging, 'subtitles.srt');
+  const outputPath = path.join(workDir, 'scene.mp4');
+  const srt = path.join(workDir, 'scene.srt');
+  await writeFile(srt, 'Original');
+  await writeFile(staged, 'New captions');
+  await writeFile(path.join(staging, 'seg-000.mp4'), 'segment-media');
+  await writeFile(path.join(staging, 'stitched-video.mp4'), 'stitched-media');
+  await writeFile(path.join(staging, 'concat.txt'), "file 'seg-000.mp4'\n");
+
+  const { signal } = new AbortController();
+  t.mock.method(signal, 'throwIfAborted', () => {
+    if (!existsSync(staged)) writeFileSync(srt, 'My translation');
+  });
+
+  await assert.rejects(
+    publishStitch(path.join(staging, 'missing.mp4'), outputPath, staged, undefined, signal),
+    SubtitleRestoreError,
+  );
+  assert.equal(await readFile(srt, 'utf8'), 'My translation');
+  assert.equal(await readFile(path.join(staging, 'previous.srt'), 'utf8'), 'Original');
+  assert.deepEqual(readdirSync(staging), ['previous.srt']);
+});
+
+test('failed recovery rename removes empty recovery dir and unrelated staged files', async t => {
+  const workDir = await mkdtemp(path.join(dir, 'enospc-rename-'));
+  const outputPath = path.join(workDir, 'scene.mp4');
+  const srtPath = path.join(workDir, 'scene.srt');
+  await writeFile(outputPath, 'old-movie');
+  await writeFile(srtPath, '1\n00:00:00,000 --> 00:00:01,000\nOriginal caption\n');
+  const tag = (await sidecarMetadata(srtPath)).at(-1)?.replace(/^opentv_srt_v1=/, '');
+  assert.ok(tag);
+
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const stagedMovie = path.join(staging, 'final.mp4');
+  await writeFile(stagedMovie, 'new-movie-bytes');
+  await writeFile(path.join(staging, 'seg-000.mp4'), 'segment-media');
+  await writeFile(path.join(staging, 'stitched-video.mp4'), 'stitched-media');
+
+  const editor = await fs.open(srtPath, 'r+');
+  t.after(() => editor.close());
+
+  const fakeProbe = 'fake-ffprobe-rename-fail';
+  mockFfprobeTag(t, fakeProbe, tag);
+
+  const realRename = fs.rename;
+  const renameMock = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (path.basename(path.dirname(to)).startsWith('.opentv-recovery-')) {
+      throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+    }
+    return realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { renameMock.mock.restore(); syncBuiltinESMExports(); });
+
+  const publication = await publishStitch(stagedMovie, outputPath, undefined, fakeProbe);
+  assert.equal(publication, 'keep-staging');
+  assert.equal(await readFile(outputPath, 'utf8'), 'new-movie-bytes');
+  assert.deepEqual(readdirSync(staging), ['previous.srt']);
+  assert.equal(readdirSync(workDir).some(entry => entry.startsWith('.opentv-recovery-')), false);
+
+  await editor.truncate();
+  await editor.write('Saved after recovery rename failure', 0);
+  await editor.sync();
+  assert.equal(await readFile(path.join(staging, 'previous.srt'), 'utf8'), 'Saved after recovery rename failure');
+});
+
+test('failed rollback keeps both previous and uncertain withdrawn subtitles while pruning media', async t => {
+  const workDir = await mkdtemp(path.join(dir, 'rollback-both-'));
+  const staging = await mkdtemp(path.join(workDir, '.opentv-stitch-'));
+  const staged = path.join(staging, 'subtitles.srt');
+  const outputPath = path.join(workDir, 'scene.mp4');
+  const srt = path.join(workDir, 'scene.srt');
+  await writeFile(srt, 'Original');
+  await writeFile(staged, 'New captions');
+  await writeFile(path.join(staging, 'seg-000.mp4'), 'segment-media');
+  await writeFile(path.join(staging, 'concat.txt'), "file 'seg-000.mp4'\n");
+
+  const { signal } = new AbortController();
+  t.mock.method(signal, 'throwIfAborted', () => {
+    if (!existsSync(staged)) writeFileSync(srt, 'Edited while installed');
+  });
+  const linkMock = t.mock.method(fs, 'link', async () => {
+    throw Object.assign(new Error('Destination occupied'), { code: 'EEXIST' });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { linkMock.mock.restore(); syncBuiltinESMExports(); });
+
+  await assert.rejects(
+    publishStitch(path.join(staging, 'missing.mp4'), outputPath, staged, undefined, signal),
+    SubtitleRestoreError,
+  );
+  assert.equal(await readFile(path.join(staging, 'previous.srt'), 'utf8'), 'Original');
+  assert.equal(await readFile(staged, 'utf8'), 'Edited while installed');
+  assert.deepEqual(readdirSync(staging).sort(), ['previous.srt', 'subtitles.srt']);
+});
+
+test('captionless export under ENOSPC cleans temporary media while keeping open-editor subtitles recoverable',
+  { skip: missingTools }, async t => {
+    const name = 'enospc';
+    const { outputPath, srtPath } = await replace(name, { subtitles: cues });
+    assert.ok(srtPath);
+    const editor = await fs.open(srtPath, 'r+');
+    t.after(() => editor.close());
+    const before = new Set(readdirSync(dir));
+
+    const realMkdtemp = fs.mkdtemp;
+    const mkdtempMock = t.mock.method(fs, 'mkdtemp', async (prefix: string, options?: Parameters<typeof fs.mkdtemp>[1]) => {
+      if (path.basename(prefix).startsWith('.opentv-recovery-')) {
+        throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+      }
+      return realMkdtemp(prefix, options);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { mkdtempMock.mock.restore(); syncBuiltinESMExports(); });
+
+    const result = await replace(name);
+    assert.equal(result.srtPath, undefined);
+    assert.ok(Math.abs(result.durationSec - 2.75) < 0.1);
+    assert.equal(existsSync(srtPath), false);
+    const { stdout } = await exec(ffprobe, [
+      '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', outputPath,
+    ]);
+    assert.match(stdout, /\bvideo\b/);
+    assert.doesNotMatch(stdout, /\bsubtitle\b/);
+
+    const staging = readdirSync(dir).find(entry => !before.has(entry) && entry.startsWith('.opentv-stitch-'));
+    assert.ok(staging);
+    assert.deepEqual(readdirSync(path.join(dir, staging)), ['previous.srt']);
+    assert.equal(readdirSync(dir).some(entry => !before.has(entry) && entry.startsWith('.opentv-recovery-')), false);
+
+    await editor.truncate();
+    await editor.write('Saved under ENOSPC', 0);
+    await editor.sync();
+    assert.equal(await readFile(path.join(dir, staging, 'previous.srt'), 'utf8'), 'Saved under ENOSPC');
+  });
