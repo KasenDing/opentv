@@ -6,7 +6,7 @@ import { BRAND } from '../shared/brand.ts';
 import { withTraceSampling } from './providers/amr-request.ts';
 import { runServer } from './run-server.ts';
 import { sessionProfile } from './mcp/session.ts';
-import { validateLoopbackMcpEndpoint } from './mcp/endpoint.ts';
+import { parseOptionalLoopbackMcpEndpoint, validateLoopbackMcpEndpoint, verifyHttpMcpEndpoint } from './mcp/endpoint.ts';
 import { apiSession, listenerOrigin, matchesToken, mcpSession, sessionToken } from './local-auth.ts';
 import { GenerationTrace } from './generation-tracking.ts';
 import { waitForProxyOrAbort } from '../shared/desktop-startup.ts';
@@ -3281,13 +3281,8 @@ export async function createServer(
   api.post('/mcp/setup', async (c) => {
     const origin = mcpToken ? currentBaseUrl : resolveRequestOrigin(c.req.raw, currentBaseUrl);
     const body = (await c.req.json().catch(() => ({}))) as {
-      host?: string;
-      transport?: 'stdio' | 'http';
-      installSkills?: boolean;
-      dryRun?: boolean;
-      force?: boolean;
-      launcherOnly?: boolean;
-      verify?: boolean;
+      host?: string; transport?: 'stdio' | 'http'; endpoint?: string;
+      installSkills?: boolean; dryRun?: boolean; force?: boolean; launcherOnly?: boolean; verify?: boolean;
     };
     if (!body.host || typeof body.host !== 'string') {
       return c.json({ error: 'host is required (e.g. codex, claude, claude-desktop, agy, cursor, opencode, hermes)' }, 400);
@@ -3295,26 +3290,21 @@ export async function createServer(
     if (body.transport !== undefined && body.transport !== 'stdio' && body.transport !== 'http') {
       return c.json({ error: 'Invalid transport; expected "stdio" or "http"' }, 400);
     }
+    const explicitEndpoint = parseOptionalLoopbackMcpEndpoint(body.endpoint);
     await startupMcpReady;
     const host = body.host;
     const setup = async () => {
       const result = await setupMcpHost({
-        ...mcpHostOptions(),
-        host,
-        transport: body.transport ?? 'stdio',
-        studioEndpoint: `${origin.replace(/\/+$/, '')}/mcp`,
-        installSkills: body.installSkills ?? true,
-        dryRun: body.dryRun ?? false,
-        force: body.force ?? false,
-        launcherOnly: body.launcherOnly ?? false,
+        ...mcpHostOptions(), host, transport: body.transport ?? 'stdio',
+        endpoint: explicitEndpoint, studioEndpoint: `${origin.replace(/\/+$/, '')}/mcp`,
+        installSkills: body.installSkills ?? true, dryRun: body.dryRun ?? false,
+        force: body.force ?? false, launcherOnly: body.launcherOnly ?? false,
       });
-      let verification = null;
-      if (body.verify !== false && !result.dryRun) {
-        verification =
-          result.transport === 'http'
-            ? await checkHttpMcpEndpoint(result.endpoint, { session: session() })
-            : await probeStdio(result.transportConfig as any);
-      }
+      const verification = body.verify !== false && !result.dryRun
+        ? result.transport === 'http'
+          ? await verifyHttpMcpEndpoint(result.endpoint, result.chosenEndpoint ? undefined : session())
+          : await probeStdio(result.transportConfig as any)
+        : null;
       if (!result.dryRun && !body.launcherOnly && verification?.ok !== false) {
         failedMcpHosts = failedMcpHosts.filter(host => host !== result.host);
       }
