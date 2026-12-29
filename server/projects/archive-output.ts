@@ -224,7 +224,10 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     const sources = new Map<string, string>();
     for (const value of deferred.keys()) {
       const source = shared.has(value) || targets.has(value)
-        ? value : await resolvePaddedAsset(store, projectId, value);
+        ? value
+        : full
+          ? (safeAssetPath(value) ? value : undefined)
+          : await resolvePaddedAsset(store, projectId, value);
       if (!source) continue;
       targets.set(source, source);
       sources.set(value, source);
@@ -306,10 +309,10 @@ export function sessionDocument(
   delete session.textTarget;
   const projectId = session.projectId || ownerProjectId;
   const mapAttachments = (attachments: AssetRef[]) => attachments.map((asset) => {
+    if (!asset || typeof asset !== 'object' || Array.isArray(asset)) return asset;
     const stored = storedAsset(asset, projectId);
     if (stored.sourceProjectId) return stored;
-    const target = assetTargets?.get(stored.relativePath) ??
-      (stored.relativePath !== stored.relativePath.trim() ? assetTargets?.get(stored.relativePath.trim()) : undefined);
+    const target = assetTargets?.get(stored.relativePath);
     return target ? { ...stored, relativePath: target } : stored;
   });
   for (const list of [session.messages, session.queuedMessages]) {
@@ -333,7 +336,7 @@ export async function collectSessionAssetPaths(
     for (const list of [session.messages, session.queuedMessages]) {
       for (const message of Array.isArray(list) ? list : []) {
         for (const asset of Array.isArray(message?.attachments) ? message.attachments : []) {
-          if (!asset.sourceProjectId && asset.relativePath) {
+          if (asset && typeof asset === 'object' && !Array.isArray(asset) && !asset.sourceProjectId && asset.relativePath) {
             add({ relativePath: asset.relativePath }, 'relativePath');
           }
         }

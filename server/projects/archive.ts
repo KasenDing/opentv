@@ -296,7 +296,7 @@ async function projectArchive(
     if (!isCanonicalProjectId(ref.sourceProjectId) || (canAccessProject && !canAccessProject(ref.sourceProjectId))) {
       throw new MissingArchiveAssetsError([{ ...location, relativePath: ref.relativePath }]);
     }
-    const sourcePath = ref.relativePath !== ref.relativePath.trim()
+    const sourcePath = mode === 'lightweight' && ref.relativePath !== ref.relativePath.trim()
       ? await resolvePaddedAsset(store, ref.sourceProjectId, ref.relativePath).catch(() => {
           // fail-open: keep inaccessible shared references unresolved, as for an unpadded source.
           return null;

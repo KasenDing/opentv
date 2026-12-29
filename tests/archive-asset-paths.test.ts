@@ -1289,6 +1289,228 @@ test('full backup-with-sessions updates queued message attachments alongside reg
   }
 });
 
+async function writeSessionLayouts(
+  rootDir: string,
+  projectId: string,
+  createdAt: string,
+  messages: unknown[],
+  queuedMessages?: unknown[],
+) {
+  const body = (id: string) => JSON.stringify({
+    id, projectId,
+    messages: [{ id: 'm1', role: 'user', content: 'hi', createdAt, attachments: messages }],
+    ...(queuedMessages && {
+      queuedMessages: [{ id: 'qm1', requestId: 'req-1', content: 'q', createdAt: 1, updatedAt: 1, attachments: queuedMessages }],
+    }),
+  });
+  await writeFile(path.join(rootDir, 'sessions/portable.json'), body('portable'));
+  await mkdir(path.join(rootDir, 'agent/sessions'), { recursive: true });
+  await writeFile(path.join(rootDir, 'agent/sessions/runtime.json'), body('runtime'));
+}
+
+test('full export reports missing local trailing-Unicode-whitespace image across canvas inputs, outputs, and historical takes instead of substituting shorter sibling', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const shorterPng = makeValidPng(0, 0, 255);
+  const longerPng = makeValidPng(255, 0, 0);
+  const shorterPath = 'assets/hero.png';
+  const longerPath = 'assets/hero.png\u3000';
+  await writeFile(path.join(project.rootDir, shorterPath), shorterPng);
+  await writeFile(path.join(project.rootDir, longerPath), longerPng);
+  const longerRef = {
+    id: 'longer', name: 'hero.png\u3000', kind: 'image' as const, relativePath: longerPath,
+    createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+  };
+  await store.updateAssetIndex(project, index => {
+    index[longerPath] = longerRef;
+    index[shorterPath] = { ...longerRef, id: 'shorter', name: 'hero.png', relativePath: shorterPath };
+  });
+
+  // When both distinct files exist, full export preserves both without confusing them.
+  const take = { id: 'take-1', prompt: '', createdAt: project.createdAt, outputAssets: [longerRef] };
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: { label: 'Image', nodeType: 'image', status: 'completed', inputAssets: [longerRef], outputAssets: [longerRef], takeHistory: [take] },
+  }] });
+  const importedBoth = await importProjectZip(store, (await exportProjectZip(store, project.id)).buffer);
+  assert.equal(importedBoth.missingAssets, undefined);
+  assert.equal(importedBoth.canvas.nodes[0].data.inputAssets?.[0].relativePath, longerPath);
+  assert.equal(importedBoth.canvas.nodes[0].data.outputAssets?.[0].relativePath, longerPath);
+  assert.equal(importedBoth.canvas.nodes[0].data.takeHistory?.[0].outputAssets?.[0].relativePath, longerPath);
+  assert.deepEqual(await readFile(path.join(importedBoth.project.rootDir, longerPath)), longerPng);
+  assert.deepEqual(await readFile(path.join(importedBoth.project.rootDir, shorterPath)), shorterPng);
+
+  // Removing the longer file while leaving the shorter sibling must report the missing file, never substitute.
+  await rm(path.join(project.rootDir, longerPath));
+  const missingCases: Array<[string, Partial<typeof canvas.nodes[number]['data']>]> = [
+    ['input', { inputAssets: [longerRef] }],
+    ['output', { outputAssets: [longerRef] }],
+    ['take', { takeHistory: [take] }],
+  ];
+  for (const [name, fields] of missingCases) {
+    await store.updateCanvas(project.id, canvas.id, { nodes: [{
+      id: `node-${name}`, type: 'image', position: { x: 0, y: 0 },
+      data: { label: `Node ${name}`, nodeType: 'image', status: 'completed', ...fields },
+    }] });
+    await assert.rejects(exportProjectZip(store, project.id), {
+      missingAssets: [{ canvasId: canvas.id, canvasName: canvas.name, nodeId: `node-${name}`, nodeLabel: `Node ${name}`, relativePath: longerPath }],
+    });
+  }
+
+  // Restoring the original file repairs export and yields the original image bytes.
+  await writeFile(path.join(project.rootDir, longerPath), longerPng);
+  const importedRestored = await importProjectZip(store, (await exportProjectZip(store, project.id)).buffer);
+  assert.equal(importedRestored.canvas.nodes[0].data.takeHistory?.[0].outputAssets?.[0].relativePath, longerPath);
+  assert.deepEqual(await readFile(path.join(importedRestored.project.rootDir, longerPath)), longerPng);
+});
+
+test('full backup-with-sessions keeps missing local trailing-Unicode-whitespace asset recoverable across metadata, index, and both session layouts', async t => {
+  const { store, project } = await fixture(t);
+  const shorterPng = makeValidPng(0, 0, 255);
+  const longerPng = makeValidPng(255, 0, 0);
+  const metaShorterPng = makeValidPng(0, 200, 50);
+  const metaLongerPng = makeValidPng(200, 50, 0);
+  const shorterPath = 'assets/hero.png';
+  const longerPath = 'assets/hero.png\u3000';
+  const metaShorterPath = 'assets/__MACOSX/x.png';
+  const metaLongerPath = 'assets/__MACOSX/x.png\u3000';
+
+  await mkdir(path.join(project.rootDir, 'assets/__MACOSX'), { recursive: true });
+  await writeFile(path.join(project.rootDir, shorterPath), shorterPng);
+  await writeFile(path.join(project.rootDir, metaShorterPath), metaShorterPng);
+  const base = { kind: 'image' as const, createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const };
+  const longerRef = { ...base, id: 'longer', name: 'hero.png\u3000', relativePath: longerPath };
+  const metaLongerRef = { ...base, id: 'meta-longer', name: 'x.png\u3000', relativePath: metaLongerPath };
+  await store.updateAssetIndex(project, index => {
+    index[longerPath] = longerRef;
+    index[shorterPath] = { ...base, id: 'shorter', name: 'hero.png', relativePath: shorterPath };
+    index[metaLongerPath] = metaLongerRef;
+    index[metaShorterPath] = { ...base, id: 'meta-shorter', name: 'x.png', relativePath: metaShorterPath };
+  });
+  await store.updateProject(project.id, { coverAssetPath: longerPath, entities: [entity(longerPath)] });
+  const storyRel = 'interactive/story.json';
+  await mkdir(path.join(project.rootDir, 'interactive'), { recursive: true });
+  await writeFile(path.join(project.rootDir, storyRel), JSON.stringify({ startNodeId: 'start', nodes: [{ id: 'start', media: { assetPath: longerPath } }] }));
+  await writeSessionLayouts(project.rootDir, project.id, project.createdAt, [longerRef, metaLongerRef], [longerRef, metaLongerRef]);
+
+  const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const index = await store.readAssetIndex(imported.project.rootDir);
+  const story = JSON.parse(await readFile(path.join(imported.project.rootDir, storyRel), 'utf8'));
+  assert.equal(imported.project.coverAssetPath, longerPath);
+  assert.equal(imported.project.entities?.[0].refAssetPath, longerPath);
+  assert.equal(story.nodes[0].media.assetPath, longerPath);
+  assert.equal(index[longerPath]?.relativePath, longerPath);
+  assert.equal(index[metaLongerPath]?.relativePath, metaLongerPath);
+
+  await writeFile(path.join(imported.project.rootDir, longerPath), longerPng);
+  await mkdir(path.join(imported.project.rootDir, 'assets/__MACOSX'), { recursive: true });
+  await writeFile(path.join(imported.project.rootDir, metaLongerPath), metaLongerPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, imported.project.coverAssetPath!)), longerPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, imported.project.entities![0].refAssetPath!)), longerPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, story.nodes[0].media.assetPath as string)), longerPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, shorterPath)), shorterPng);
+  const renamedMetaShorter = Object.entries(index).find(([, item]) => item.id === 'meta-shorter')?.[0];
+  assert.ok(renamedMetaShorter && renamedMetaShorter !== metaShorterPath);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, renamedMetaShorter)), metaShorterPng);
+  for (const rel of ['sessions/portable.json', 'sessions/runtime.json']) {
+    const session = JSON.parse(await readFile(path.join(imported.project.rootDir, rel), 'utf8'));
+    for (const msg of [session.messages[0], session.queuedMessages[0]]) {
+      assert.equal(msg.attachments[0].relativePath, longerPath);
+      assert.equal(msg.attachments[1].relativePath, metaLongerPath);
+      assert.deepEqual(await readFile(path.join(imported.project.rootDir, msg.attachments[0].relativePath)), longerPng);
+      assert.deepEqual(await readFile(path.join(imported.project.rootDir, msg.attachments[1].relativePath)), metaLongerPng);
+    }
+  }
+});
+
+test('full backup-with-sessions preserves missing shared trailing-Unicode-whitespace references instead of substituting shorter sibling', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const { project: source } = await store.createProject({ name: 'Source' });
+  const shorterPng = makeValidPng(0, 0, 255);
+  const longerPng = makeValidPng(255, 0, 0);
+  const shorterPath = 'assets/hero.png';
+  const longerPath = 'assets/hero.png\u3000';
+  await writeFile(path.join(source.rootDir, shorterPath), shorterPng);
+  await writeFile(path.join(source.rootDir, longerPath), longerPng);
+  const sharedRef = {
+    id: 'shared-longer', name: 'hero.png\u3000', kind: 'image' as const,
+    relativePath: longerPath, sourceProjectId: source.id, createdAt: source.createdAt,
+  };
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: {
+      label: 'Image', nodeType: 'image', status: 'completed',
+      inputAssets: [sharedRef], outputAssets: [sharedRef],
+      takeHistory: [{ id: 'take-1', prompt: '', createdAt: source.createdAt, outputAssets: [sharedRef] }],
+    },
+  }] });
+  await writeSessionLayouts(project.rootDir, project.id, project.createdAt, [sharedRef], [sharedRef]);
+
+  // When both shared files exist, full export inlines the exact longer image.
+  const importedPresent = await importProjectZip(store, (await exportProjectZip(store, project.id, 'backup-with-sessions')).buffer);
+  const inlined = importedPresent.canvas.nodes[0].data.outputAssets![0];
+  assert.equal(inlined.sourceProjectId, undefined);
+  assert.deepEqual(await readFile(path.join(importedPresent.project.rootDir, inlined.relativePath)), longerPng);
+
+  // Removing the longer shared file while leaving the shorter one must not substitute the shorter image.
+  await rm(path.join(source.rootDir, longerPath));
+  const missingExport = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  assert.equal((await JSZip.loadAsync(missingExport.buffer)).file(/\/assets\/shared\//).length, 0);
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, missingExport.buffer);
+  const nodeData = imported.canvas.nodes[0].data;
+  const canvasRefs = [nodeData.inputAssets![0], nodeData.outputAssets![0], nodeData.takeHistory![0].outputAssets![0]];
+  for (const ref of canvasRefs) {
+    assert.equal(ref.sourceProjectId, source.id);
+    assert.equal(ref.relativePath, longerPath);
+  }
+  await writeFile(path.join(source.rootDir, longerPath), longerPng);
+  for (const ref of canvasRefs) {
+    assert.deepEqual(await readFile(await store.resolveAssetAbsolutePath(ref.sourceProjectId!, ref.relativePath)), longerPng);
+  }
+  for (const rel of ['sessions/portable.json', 'sessions/runtime.json']) {
+    const session = JSON.parse(await readFile(path.join(imported.project.rootDir, rel), 'utf8'));
+    for (const msg of [session.messages[0], session.queuedMessages[0]]) {
+      assert.equal(msg.attachments[0].sourceProjectId, source.id);
+      assert.equal(msg.attachments[0].relativePath, longerPath);
+      assert.deepEqual(await readFile(await store.resolveAssetAbsolutePath(msg.attachments[0].sourceProjectId, msg.attachments[0].relativePath)), longerPng);
+    }
+  }
+  assert.deepEqual(await readFile(path.join(source.rootDir, shorterPath)), shorterPng);
+});
+
+test('full backup-with-sessions skips malformed null queued attachments while preserving valid attachments in both session layouts', async t => {
+  const { store, project } = await fixture(t);
+  const metaPng = makeValidPng(70, 140, 210);
+  const regularPng = makeValidPng(210, 140, 70);
+  await writeFile(path.join(project.rootDir, 'assets/desktop.ini'), metaPng);
+  await writeFile(path.join(project.rootDir, 'assets/ok.png'), regularPng);
+  const base = { kind: 'image' as const, createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const };
+  const metaRef = { ...base, id: 'meta', name: 'desktop.ini', relativePath: 'assets/desktop.ini' };
+  const regularRef = { ...base, id: 'ok', name: 'ok.png', relativePath: 'assets/ok.png' };
+  await store.updateAssetIndex(project, index => { index[metaRef.relativePath] = metaRef; index[regularRef.relativePath] = regularRef; });
+  await writeSessionLayouts(project.rootDir, project.id, project.createdAt, [null, regularRef], [null, metaRef, regularRef]);
+
+  const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const index = await store.readAssetIndex(imported.project.rootDir);
+  const renamedMeta = Object.entries(index).find(([, item]) => item.id === 'meta')?.[0];
+  assert.ok(renamedMeta && renamedMeta !== 'assets/desktop.ini');
+  for (const rel of ['sessions/portable.json', 'sessions/runtime.json']) {
+    const session = JSON.parse(await readFile(path.join(imported.project.rootDir, rel), 'utf8'));
+    const validMsg = session.messages[0].attachments.find((item: { id?: string } | null) => item?.id === 'ok');
+    const validMeta = session.queuedMessages[0].attachments.find((item: { id?: string } | null) => item?.id === 'meta');
+    const validRegular = session.queuedMessages[0].attachments.find((item: { id?: string } | null) => item?.id === 'ok');
+    assert.equal(validMsg?.relativePath, 'assets/ok.png');
+    assert.equal(validMeta?.relativePath, renamedMeta);
+    assert.equal(validRegular?.relativePath, 'assets/ok.png');
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, validMeta.relativePath)), metaPng);
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, validRegular.relativePath)), regularPng);
+  }
+});
+
 for (const filename of ['12:34.png', 'old..']) {
   test('full export preserves #451 archive filename restrictions for ' + filename, { skip: process.platform === 'win32' }, async t => {
     const { store, project, canvas } = await fixture(t);
