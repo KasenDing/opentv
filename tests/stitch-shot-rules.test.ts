@@ -95,14 +95,29 @@ test('unselected narration does not suppress music and effects on the same node'
   assert.deepEqual(plan.audioAssets, [music, effect, media.B]);
 });
 
-test('storyboard audio ordering puts bound shots before scripted overflow across permutations', async t => {
+test('stitch audio ordering keeps path order for matching and sorts scripted voices after bound shots', async t => {
   const { canvas, media } = await fixture(t);
+  const sortStoryboard = (doc: CanvasDocument) => {
+    const plan = canvasSources(doc.nodes, true, doc.edges);
+    const { audioTrack, omittedAudio } = resolveStitchShots(doc.nodes, plan.sources.map(a => a.relativePath), doc.edges);
+    const matched = matchStitchAssets(doc.nodes, plan.audioAssets.map(a => a.relativePath), 'audio', omittedAudio);
+    return {
+      raw: plan.audioAssets.map(a => a.id),
+      ordered: orderStitchAudioTracks(matched.map(entry => ({
+        id: entry.node?.id,
+        assetId: entry.asset?.id,
+        voiceOrder: audioTrack(entry.node, entry.asset).voiceOrder,
+      }))),
+    };
+  };
+
   for (const voices of ['BXA', 'XBA', 'AXB', 'XAB', 'BAX', 'ABX']) {
     const { doc } = stitchCase({
       id: 'order-' + voices, shots: 'A1 B2 X-', clips: '12', entry: 'B', voices, sub: 'A/B', voice: 'A/B~X',
     }, canvas, media);
-    const plan = canvasSources(doc.nodes, true, doc.edges);
-    assert.deepEqual(plan.audioAssets.map(a => a.id), ['A', 'B', 'X'], voices);
+    const { raw, ordered } = sortStoryboard(doc);
+    assert.deepEqual(raw, [...voices], voices + ' raw path order');
+    assert.deepEqual(ordered.map(entry => entry.assetId), ['A', 'B', 'X'], voices + ' sorted');
   }
 
   // Multiple overflow lines preserve script order after bound dialogue while keeping bgm/sfx in place.
@@ -110,8 +125,18 @@ test('storyboard audio ordering puts bound shots before scripted overflow across
     id: 'order-multi-overflow', shots: 'A1 B2 X- Y-', clips: '12', entry: 'B',
     voices: 'CYBXA', roles: { C: 'bgm' }, sub: 'A/B', voice: 'A+C~C/B+C~C+X',
   }, canvas, media);
-  const plan = canvasSources(doc.nodes, true, doc.edges);
-  assert.deepEqual(plan.audioAssets.map(a => a.id), ['C', 'A', 'B', 'X', 'Y']);
+  const multi = sortStoryboard(doc);
+  assert.deepEqual(multi.raw, ['C', 'Y', 'B', 'X', 'A']);
+  assert.deepEqual(multi.ordered.map(entry => entry.assetId), ['C', 'A', 'B', 'X', 'Y']);
+
+  // Preserving raw path order keeps repeated recordings matched to their own nodes before sorting voices.
+  const reused = stitchCase({
+    id: 'order-reused-B', shots: 'A1 B3', clips: '123', entry: 'B', voices: 'BYA', sub: 'A/-/B', voice: 'A/B/B',
+  }, canvas, media);
+  reused.doc.nodes.find(n => n.id === 'aY')!.data.outputAssets = [media.B];
+  const reusedResult = sortStoryboard(reused.doc);
+  assert.deepEqual(reusedResult.raw, ['B', 'B', 'A']);
+  assert.deepEqual(reusedResult.ordered.map(entry => entry.id), ['aA', 'aY', 'aB']);
 
   // orderStitchAudioTracks leaves unindexed standalone tracks in place around sorted scripted voices.
   const mixed = [
@@ -317,4 +342,83 @@ test('reordered scripted overflow preserves music, effects and standalone narrat
     { sub: 'A/B', voice: 'Y/B' },
     'standalone narration before bound dialogue',
   );
+});
+
+test('storyboard exports keep narration and effect timing when recordings are reused', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+
+  await t.test('standalone narration reusing bound recording B plays at 1 s and 2 s', async () => {
+    const longMedia = { ...media };
+    for (const key of ['A', 'B'] as const) {
+      await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, 1));
+      longMedia[key] = { ...media[key], durationSec: 1 };
+    }
+    const sharedNarration = stitchCase({
+      id: 'shared-narration-B',
+      shots: 'A1 B3',
+      clips: '123',
+      entry: 'B',
+      voices: 'BYA',
+      sub: 'A/-/B',
+      voice: 'A~A/B~B/B~B',
+    }, canvas, longMedia);
+    sharedNarration.doc.nodes.find(n => n.id === 'aY')!.data.outputAssets = [longMedia.B];
+    const plan = canvasSources(sharedNarration.doc.nodes, true, sharedNarration.doc.edges);
+    assert.deepEqual(
+      await renderCase(server, sharedNarration.doc, {
+        ...sharedNarration.body,
+        audioPaths: plan.audioAssets.map(a => a.relativePath),
+      }, project.rootDir, '123'),
+      { sub: 'A/-/B', voice: 'A~A/B~B/B~B' },
+    );
+  });
+
+  await t.test('sound effects keep original timing when one reuses a scripted recording', async () => {
+    for (const key of ['A', 'B'] as const) {
+      await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, 0.32));
+    }
+    const sharedEffects = stitchCase({
+      id: 'shared-sfx-B',
+      shots: 'A1 B3',
+      clips: '123',
+      entry: 'B',
+      voices: 'BCYA',
+      roles: { C: 'sfx', Y: 'sfx' },
+      sub: 'A/-/B',
+      voice: 'A+B/Y/B',
+    }, canvas, media);
+    sharedEffects.doc.nodes.find(n => n.id === 'aC')!.data.outputAssets = [media.B];
+    const plan = canvasSources(sharedEffects.doc.nodes, true, sharedEffects.doc.edges);
+    assert.deepEqual(
+      await renderCase(server, sharedEffects.doc, {
+        ...sharedEffects.body,
+        audioPaths: plan.audioAssets.map(a => a.relativePath),
+      }, project.rootDir, '123'),
+      { sub: 'A/-/B', voice: 'A+B/Y/B' },
+    );
+  });
+
+  await t.test('scripted overflow stays after bound dialogue without swapping shared sound effects', async () => {
+    await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 1.1));
+    const overflowMedia = { ...media, X: { ...media.X, durationSec: 1.1 } };
+    const overflowWithSharedSfx = stitchCase({
+      id: 'shared-sfx-with-overflow',
+      shots: 'A1 B2 X-',
+      clips: '12',
+      entry: 'B',
+      voices: 'BCYXA',
+      roles: { C: 'sfx', Y: 'sfx' },
+      sub: 'A/B',
+      voice: 'A+B/B+Y~X',
+    }, canvas, overflowMedia);
+    overflowWithSharedSfx.doc.nodes.find(n => n.id === 'aC')!.data.outputAssets = [media.B];
+    const plan = canvasSources(overflowWithSharedSfx.doc.nodes, true, overflowWithSharedSfx.doc.edges);
+    assert.deepEqual(
+      await renderCase(server, overflowWithSharedSfx.doc, {
+        ...overflowWithSharedSfx.body,
+        audioPaths: plan.audioAssets.map(a => a.relativePath),
+      }, project.rootDir, '12'),
+      { sub: 'A/B', voice: 'A+B/B+Y~X' },
+    );
+  });
 });

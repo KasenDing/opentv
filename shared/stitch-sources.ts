@@ -220,13 +220,9 @@ export function canvasSources(nodes: CanvasNode[], storyboard = false, edges: Ca
   const sources = videos.length ? videos : images;
   if (!sources.length) missingNodes.push(...emptyImages);
   const { audioTrack } = resolveStitchShots(nodes, sources.map(a => a.relativePath), edges);
-  const audioAssets = orderStitchAudioTracks(
-    audioNodes.flatMap(node => (node.data.outputAssets ?? []).flatMap(asset => {
-      if (asset.kind !== 'audio' || !asset.relativePath?.trim()) return [];
-      const { omitted, voiceOrder } = audioTrack(node, asset);
-      return omitted ? [] : [{ asset, voiceOrder }];
-    })),
-  ).map(entry => entry.asset);
+  // Preserve audio path order until /stitch matches each occurrence to its node, then sort scripted voices.
+  const audioAssets = audioNodes.flatMap(node => (node.data.outputAssets ?? []).filter(asset =>
+    asset.kind === 'audio' && asset.relativePath?.trim() && !audioTrack(node, asset).omitted));
   return { sources, missingNodes, audioAssets, blocked: !sources.length };
 }
 
