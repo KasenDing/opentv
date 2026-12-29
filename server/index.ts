@@ -1808,28 +1808,23 @@ export async function createServer(
           absClips.push({ path: abs });
         }
 
-        const rawAudios: Array<{ track: StitchAudioInput; voiceOrder?: number }> = [];
+        const rawAudios: Array<StitchAudioInput & { overflowOrder?: number }> = [];
         for (const entry of audioSources) {
-          const { role, clipIndex, omitted, voiceOrder } = audioTrack(entry.node, entry.asset);
+          const { role, clipIndex, omitted, overflowOrder } = audioTrack(entry.node, entry.asset);
           if (omitted && !Array.isArray(body.audioPaths)) continue;
           const abs = !options.canAccessProject && path.isAbsolute(entry.path)
             ? entry.path
             : await resolveStitchAsset(() => store.resolveAssetAbsolutePath(projectId, entry.path));
           rawAudios.push({
-            voiceOrder,
-            track: {
-              path: abs, role,
-              ...(clipIndex !== undefined ? { clipIndex } : {}),
-              volume: role === 'bgm' ? 0.25 : 1.0,
-            },
+            path: abs, role, volume: role === 'bgm' ? 0.25 : 1.0,
+            ...(clipIndex !== undefined ? { clipIndex } : {}),
+            ...(overflowOrder !== undefined ? { overflowOrder } : {}),
           });
         }
         signal?.throwIfAborted();
-        absAudios = await ffmpegMedia.alignSequentialAudioTracks(
-          absClips,
-          orderStitchAudioTracks(rawAudios).map(entry => entry.track),
-          signal,
-        );
+        const orderedAudios = orderStitchAudioTracks(rawAudios).map(({ path: p, role, clipIndex, volume }): StitchAudioInput =>
+          ({ path: p, role, volume, ...(clipIndex !== undefined ? { clipIndex } : {}) }));
+        absAudios = await ffmpegMedia.alignSequentialAudioTracks(absClips, orderedAudios, signal);
       }
 
       signal?.throwIfAborted();

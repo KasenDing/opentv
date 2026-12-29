@@ -106,7 +106,7 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
       ordered: orderStitchAudioTracks(matched.map(entry => ({
         id: entry.node?.id,
         assetId: entry.asset?.id,
-        voiceOrder: audioTrack(entry.node, entry.asset).voiceOrder,
+        ...audioTrack(entry.node, entry.asset),
       }))),
     };
   };
@@ -138,15 +138,56 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
   assert.deepEqual(reusedResult.raw, ['B', 'B', 'A']);
   assert.deepEqual(reusedResult.ordered.map(entry => entry.id), ['aA', 'aY', 'aB']);
 
-  // orderStitchAudioTracks leaves unindexed standalone tracks in place around sorted scripted voices.
+  // Standalone narration before a later bound cut keeps its slot when overflow is deferred.
+  const xyB = orderStitchAudioTracks([
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y', role: 'voiceover' as const },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
+  ]);
+  assert.deepEqual(xyB.map(e => [e.id, e.clipIndex]), [['Y', 1], ['B', 2], ['X', undefined]]);
+
+  // Multiple overflows or standalone narrations never collide with the later bound cut.
+  const twoOverflows = orderStitchAudioTracks([
+    { id: 'X2', role: 'voiceover' as const, overflowOrder: 1 },
+    { id: 'X1', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y', role: 'voiceover' as const },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
+  ]);
+  assert.deepEqual(twoOverflows.map(e => [e.id, e.clipIndex]), [['Y', 1], ['B', 2], ['X1', undefined], ['X2', undefined]]);
+
+  const twoStandalone = orderStitchAudioTracks([
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y1', role: 'voiceover' as const },
+    { id: 'Y2', role: 'voiceover' as const },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
+  ]);
+  assert.deepEqual(twoStandalone.map(e => [e.id, e.clipIndex]), [['Y1', undefined], ['Y2', undefined], ['B', 2], ['X', undefined]]);
+
+  // Standalone narration without room before a bound cut moves after it rather than displacing it.
+  const noRoom = orderStitchAudioTracks([
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y', role: 'voiceover' as const },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 0 },
+  ]);
+  assert.deepEqual(noRoom.map(e => [e.id, e.clipIndex]), [['B', 0], ['Y', undefined], ['X', undefined]]);
+
+  // Without bound cuts, overflow keeps its place relative to standalone narration.
+  const noBound = orderStitchAudioTracks([
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y', role: 'voiceover' as const },
+  ]);
+  assert.deepEqual(noBound.map(e => e.id), ['X', 'Y']);
+
+  // Non-voiceover tracks stay in place around sorted bound voices, fitting standalone narration, and deferred overflow.
   const mixed = [
-    { id: 'bgm', voiceOrder: undefined },
-    { id: 'B', voiceOrder: 1 },
-    { id: 'standalone', voiceOrder: undefined },
-    { id: 'X', voiceOrder: 2 },
-    { id: 'A', voiceOrder: 0 },
+    { id: 'bgm', role: 'bgm' as const },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
+    { id: 'standalone', role: 'voiceover' as const },
+    { id: 'sfx', role: 'sfx' as const, clipIndex: 1 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
   ];
-  assert.deepEqual(orderStitchAudioTracks(mixed).map(entry => entry.id), ['bgm', 'A', 'standalone', 'B', 'X']);
+  assert.deepEqual(orderStitchAudioTracks(mixed).map(entry => entry.id), ['bgm', 'A', 'standalone', 'sfx', 'B', 'X']);
 });
 
 async function renderOutput(server: Awaited<ReturnType<typeof createServer>>, doc: CanvasDocument,
@@ -421,4 +462,45 @@ test('storyboard exports keep narration and effect timing when recordings are re
       { sub: 'A/B', voice: 'A+B/B+Y~X' },
     );
   });
+});
+
+test('deferring scripted overflow preserves standalone narration before a later bound shot', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  for (const key of ['X', 'Y'] as const) {
+    await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, 1));
+  }
+
+  for (const bDuration of [1, 0.32] as const) {
+    await writeFile(path.join(project.rootDir, media.B.relativePath), tone('B', bDuration));
+    const caseMedia = {
+      ...media,
+      X: { ...media.X, durationSec: 1 },
+      Y: { ...media.Y, durationSec: 1 },
+      B: { ...media.B, durationSec: bDuration },
+    };
+
+    for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+      const { doc, body } = stitchCase({
+        id: `overflow-standalone-${mode}-${bDuration}`,
+        shots: 'A- C- B3 X-',
+        silent: 'AC',
+        clips: '123',
+        voices: 'XYB',
+        ...(mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'XYB' }),
+        sub: 'A/C/B',
+        voice: bDuration === 1 ? '-/Y~Y/B~B' : '-/Y~Y/B~X',
+      }, canvas, caseMedia);
+      const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+      const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+      const label = `${mode} (B=${bDuration}s)`;
+      assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-', cues.get(2) ?? '-'].join('/'), 'A/C/B', label + ' captions');
+      assert.equal(audible(pcm, 0), '', label + ' shot 1 start');
+      assert.equal(audible(pcm, 0.5), '', label + ' shot 1 mid');
+      assert.equal(audible(pcm, 1), 'Y', label + ' standalone narration start at 1 s');
+      assert.equal(audible(pcm, 1.5), 'Y', label + ' standalone narration mid');
+      assert.equal(audible(pcm, 1.8), 'Y', label + ' standalone narration end');
+      assert.equal(audible(pcm, 2), 'B', label + ' bound dialogue start at 2 s');
+      assert.equal(audible(pcm, 2.5), bDuration === 1 ? 'B' : 'X', label + ' shot 3 tail');
+    }
+  }
 });
