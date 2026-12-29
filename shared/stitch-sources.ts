@@ -104,8 +104,13 @@ function planShotAudio(
     if (original < slots.length) effectPositions.set(id, original);
   }
   for (const id of audioNodeIdToClipIndex.keys()) omittedAudio.delete(id);
+  const overflowOrder = new Map<string, number>();
   for (const shot of overflow) {
-    if (shot.audioNodeId) omittedAudio.delete(shot.audioNodeId);
+    if (!shot.audioNodeId) continue;
+    omittedAudio.delete(shot.audioNodeId);
+    if (!audioNodeIdToClipIndex.has(shot.audioNodeId) && !overflowOrder.has(shot.audioNodeId)) {
+      overflowOrder.set(shot.audioNodeId, slots.length + overflowOrder.size);
+    }
   }
 
   // A node can contain several assets. Only voiceovers follow shot selection and reordering.
@@ -116,9 +121,24 @@ function planShotAudio(
         asset?.role === 'sfx' || data?.mode === 'text-to-sfx' ? 'sfx' : 'voiceover');
     const indices = role === 'voiceover' ? audioNodeIdToClipIndex : effectPositions;
     const omitted = role === 'voiceover' && !!node && omittedAudio.has(node.id);
-    return { role, omitted, clipIndex: node && indices.get(node.id) };
+    const clipIndex = node && indices.get(node.id);
+    const voiceOrder = role === 'voiceover' && node
+      ? (clipIndex ?? overflowOrder.get(node.id))
+      : undefined;
+    return { role, omitted, clipIndex, voiceOrder };
   }
   return { audioNodeIdToClipIndex, omittedAudio, audioTrack };
+}
+
+// Sequential alignment advances a shared voice cursor. Sort scripted voiceover slots
+// (bound shot cuts first, then scripted overflow in script order) while leaving
+// standalone narration, music and sound effects in their original places.
+export function orderStitchAudioTracks<T extends { voiceOrder?: number }>(tracks: T[]): T[] {
+  const ordered = tracks
+    .filter(track => track.voiceOrder !== undefined)
+    .sort((a, b) => a.voiceOrder! - b.voiceOrder!);
+  let next = 0;
+  return tracks.map(track => track.voiceOrder !== undefined ? ordered[next++] : track);
 }
 
 export function resolveStitchShots(nodes: CanvasNode[], paths: string[], edges: CanvasDocument['edges'] = []) {
@@ -200,8 +220,13 @@ export function canvasSources(nodes: CanvasNode[], storyboard = false, edges: Ca
   const sources = videos.length ? videos : images;
   if (!sources.length) missingNodes.push(...emptyImages);
   const { audioTrack } = resolveStitchShots(nodes, sources.map(a => a.relativePath), edges);
-  const audioAssets = audioNodes.flatMap(node => (node.data.outputAssets ?? []).filter(asset =>
-    asset.kind === 'audio' && asset.relativePath?.trim() && !audioTrack(node, asset).omitted));
+  const audioAssets = orderStitchAudioTracks(
+    audioNodes.flatMap(node => (node.data.outputAssets ?? []).flatMap(asset => {
+      if (asset.kind !== 'audio' || !asset.relativePath?.trim()) return [];
+      const { omitted, voiceOrder } = audioTrack(node, asset);
+      return omitted ? [] : [{ asset, voiceOrder }];
+    })),
+  ).map(entry => entry.asset);
   return { sources, missingNodes, audioAssets, blocked: !sources.length };
 }
 

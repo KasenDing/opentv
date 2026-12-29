@@ -1745,7 +1745,7 @@ export async function createServer(
       let subtitleCues: SubtitleCue[] | undefined = body.subtitles;
       let storyboardShots: Parameters<typeof buildEditorSrt>[0] = [];
 
-      const { compareCanvasPosition, matchStitchAssets, resolveStitchShots, stitchSources } = await import('../shared/stitch-sources.ts');
+      const { compareCanvasPosition, matchStitchAssets, orderStitchAudioTracks, resolveStitchShots, stitchSources } = await import('../shared/stitch-sources.ts');
       const plan = stitchSources(canvas, body);
       if (plan.blocked) {
         const names = plan.scope === 'connected' ? plan.missingNodes.map(n => n.data.label || n.id) : [];
@@ -1808,28 +1808,26 @@ export async function createServer(
           absClips.push({ path: abs });
         }
 
-        const rawAudios: StitchAudioInput[] = [];
+        const rawAudios: Array<{ track: StitchAudioInput; voiceOrder?: number }> = [];
         for (const entry of audioSources) {
-          const { role, clipIndex, omitted } = audioTrack(entry.node, entry.asset);
+          const { role, clipIndex, omitted, voiceOrder } = audioTrack(entry.node, entry.asset);
           if (omitted && !Array.isArray(body.audioPaths)) continue;
           const abs = !options.canAccessProject && path.isAbsolute(entry.path)
             ? entry.path
             : await resolveStitchAsset(() => store.resolveAssetAbsolutePath(projectId, entry.path));
           rawAudios.push({
-            path: abs, role,
-            ...(clipIndex !== undefined ? { clipIndex } : {}),
-            volume: role === 'bgm' ? 0.25 : 1.0,
+            voiceOrder,
+            track: {
+              path: abs, role,
+              ...(clipIndex !== undefined ? { clipIndex } : {}),
+              volume: role === 'bgm' ? 0.25 : 1.0,
+            },
           });
         }
         signal?.throwIfAborted();
-        // Sequential alignment advances a shared voice cursor. Sort only indexed voice slots,
-        // leaving explicit standalone files, music and sound effects in their original places.
-        const indexedVoice = (track: StitchAudioInput) => track.role === 'voiceover' && track.clipIndex !== undefined;
-        const voices = rawAudios.filter(indexedVoice).sort((a, b) => a.clipIndex! - b.clipIndex!);
-        let nextVoice = 0;
         absAudios = await ffmpegMedia.alignSequentialAudioTracks(
           absClips,
-          rawAudios.map(track => indexedVoice(track) ? voices[nextVoice++] : track),
+          orderStitchAudioTracks(rawAudios).map(entry => entry.track),
           signal,
         );
       }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { canvasSources, matchStitchAssets, resolveStitchShots, stitchSources } from '../shared/stitch-sources.ts';
+import { canvasSources, matchStitchAssets, orderStitchAudioTracks, resolveStitchShots, stitchSources } from '../shared/stitch-sources.ts';
 import type { AssetRef, CanvasDocument } from '../shared/types.ts';
 import { ffmpegMedia, type StitchAudioInput } from '../server/media/ffmpeg.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
@@ -39,8 +39,8 @@ async function fixture(t: TestContext, render = false) {
   return { server, project, canvas, media, video, image };
 }
 
-function tone(key: string) {
-  const wav = makeValidWav(0.32);
+function tone(key: string, durationSec = 0.32) {
+  const wav = makeValidWav(durationSec);
   const hz = 400 + 200 * tones.indexOf(key);
   for (let i = 0; i < (wav.length - 44) / 2; i++) wav.writeInt16LE(Math.round(4096 * Math.sin(i * hz * Math.PI / 4000)), 44 + 2 * i);
   return wav;
@@ -95,8 +95,37 @@ test('unselected narration does not suppress music and effects on the same node'
   assert.deepEqual(plan.audioAssets, [music, effect, media.B]);
 });
 
-async function renderCase(server: Awaited<ReturnType<typeof createServer>>, doc: CanvasDocument,
-  body: object, root: string, clips: string) {
+test('storyboard audio ordering puts bound shots before scripted overflow across permutations', async t => {
+  const { canvas, media } = await fixture(t);
+  for (const voices of ['BXA', 'XBA', 'AXB', 'XAB', 'BAX', 'ABX']) {
+    const { doc } = stitchCase({
+      id: 'order-' + voices, shots: 'A1 B2 X-', clips: '12', entry: 'B', voices, sub: 'A/B', voice: 'A/B~X',
+    }, canvas, media);
+    const plan = canvasSources(doc.nodes, true, doc.edges);
+    assert.deepEqual(plan.audioAssets.map(a => a.id), ['A', 'B', 'X'], voices);
+  }
+
+  // Multiple overflow lines preserve script order after bound dialogue while keeping bgm/sfx in place.
+  const { doc } = stitchCase({
+    id: 'order-multi-overflow', shots: 'A1 B2 X- Y-', clips: '12', entry: 'B',
+    voices: 'CYBXA', roles: { C: 'bgm' }, sub: 'A/B', voice: 'A+C~C/B+C~C+X',
+  }, canvas, media);
+  const plan = canvasSources(doc.nodes, true, doc.edges);
+  assert.deepEqual(plan.audioAssets.map(a => a.id), ['C', 'A', 'B', 'X', 'Y']);
+
+  // orderStitchAudioTracks leaves unindexed standalone tracks in place around sorted scripted voices.
+  const mixed = [
+    { id: 'bgm', voiceOrder: undefined },
+    { id: 'B', voiceOrder: 1 },
+    { id: 'standalone', voiceOrder: undefined },
+    { id: 'X', voiceOrder: 2 },
+    { id: 'A', voiceOrder: 0 },
+  ];
+  assert.deepEqual(orderStitchAudioTracks(mixed).map(entry => entry.id), ['bgm', 'A', 'standalone', 'B', 'X']);
+});
+
+async function renderOutput(server: Awaited<ReturnType<typeof createServer>>, doc: CanvasDocument,
+  body: object, root: string) {
   await server.store.updateCanvas(doc.projectId, doc.id, { nodes: doc.nodes, edges: doc.edges });
   const res = await server.app.request('/api/projects/' + doc.projectId + '/canvases/' + doc.id + '/stitch?wait=1', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -108,6 +137,12 @@ async function renderCase(server: Awaited<ReturnType<typeof createServer>>, doc:
   const { stdout: srt } = await exec('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:s:0', '-f', 'srt', '-']);
   const { stdout: pcm } = await exec('ffmpeg', ['-v', 'error', '-i', file, '-vn', '-ar', '8000',
     '-ac', '1', '-f', 's16le', '-'], { encoding: 'buffer' });
+  return { srt, pcm };
+}
+
+async function renderCase(server: Awaited<ReturnType<typeof createServer>>, doc: CanvasDocument,
+  body: object, root: string, clips: string) {
+  const { srt, pcm } = await renderOutput(server, doc, body, root);
   const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
   const sub: string[] = [], voice: string[] = [];
   let start = 0;
@@ -209,4 +244,77 @@ test('boardroom template reuses the opening frame and syncs captions and narrati
   assert.equal(editor.data.aspectRatio, '9:16');
   const cut = await renderCase(server, doc, { nodeId: editor.id, generateSrt: true }, project.rootDir, '123');
   assert.deepEqual(cut, { sub: lines.join('/'), voice: 'A/B/C' });
+});
+
+test('storyboard and explicit-path exports keep reordered scripted overflow after bound shot dialogue', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  // Issue #1164: A bound to shot 1, B bound to shot 2, scripted overflow X after B,
+  // with recordings arranged in B, X, A order for both 0.6 s and 1.1 s durations.
+  for (const durationSec of [0.6, 1.1]) {
+    const xPath = path.join(project.rootDir, media.X.relativePath);
+    await writeFile(xPath, tone('X', durationSec));
+    const caseMedia = { ...media, X: { ...media.X, durationSec } };
+    for (const mode of ['storyboard', 'explicit'] as const) {
+      const { doc, body } = stitchCase({
+        id: `1164-${mode}-${durationSec}`,
+        shots: 'A1 B2 X-',
+        clips: '12',
+        voices: 'BXA',
+        ...(mode === 'storyboard' ? { entry: 'B' } : { audio: 'BXA' }),
+        sub: 'A/B',
+        voice: 'A/B~X',
+      }, canvas, caseMedia);
+      const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+      const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+      const label = `${mode} (X=${durationSec}s)`;
+      assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-'].join('/'), 'A/B', label + ' captions');
+      // A plays in full at shot 1, B starts at the 1 s cut and plays in full, X follows B at 1.5 s.
+      assert.equal(audible(pcm, 0), 'A', label + ' shot 1 start');
+      assert.equal(audible(pcm, 0.12), 'A', label + ' shot 1 end');
+      assert.equal(audible(pcm, 0.5), '', label + ' shot 1 gap');
+      assert.equal(audible(pcm, 1), 'B', label + ' shot 2 cut');
+      assert.equal(audible(pcm, 1.12), 'B', label + ' shot 2 end');
+      assert.equal(audible(pcm, 1.5), 'X', label + ' overflow after B');
+      assert.equal(audible(pcm, 1.75), 'X', label + ' overflow tail');
+    }
+  }
+});
+
+test('reordered scripted overflow preserves music, effects and standalone narration', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 1.1));
+  const caseMedia = { ...media, X: { ...media.X, durationSec: 1.1 } };
+
+  // Music (C as bgm) and sound effect (Y as sfx) mixed with B, X, A scripted voices.
+  const withMusicAndSfx = stitchCase({
+    id: '1164-bgm-sfx',
+    shots: 'A1 B2 X-',
+    clips: '12',
+    entry: 'B',
+    voices: 'CBXYA',
+    roles: { C: 'bgm', Y: 'sfx' },
+    sub: 'A/B',
+    voice: 'A+C+Y~C/B+C~C+X',
+  }, canvas, caseMedia);
+  assert.deepEqual(
+    await renderCase(server, withMusicAndSfx.doc, withMusicAndSfx.body, project.rootDir, '12'),
+    { sub: 'A/B', voice: 'A+C+Y~C/B+C~C+X' },
+    'storyboard with bgm and sfx',
+  );
+
+  // Explicit standalone narration Y before bound voice B (no A in audioPaths) stays in slot 0.
+  const standalone = stitchCase({
+    id: '1164-standalone',
+    shots: 'A1 B2',
+    clips: '12',
+    audio: 'YB',
+    voices: 'ABY',
+    sub: 'A/B',
+    voice: 'Y/B',
+  }, canvas, caseMedia);
+  assert.deepEqual(
+    await renderCase(server, standalone.doc, standalone.body, project.rootDir, '12'),
+    { sub: 'A/B', voice: 'Y/B' },
+    'standalone narration before bound dialogue',
+  );
 });
