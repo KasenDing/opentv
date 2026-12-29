@@ -1025,3 +1025,98 @@ test('reordered overflow avoids truncation when waiting for the next cut while a
     assert.equal(audible(pcm, 3.5), 'C', label + ': C full through 3.5 s');
   }
 });
+
+test('standalone narration between reordered overflow avoids truncating subsequent reordered dialogue', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', 0.5));
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 0.5));
+  await writeFile(path.join(project.rootDir, media.B.relativePath), tone('B', 0.5));
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 1));
+  const shortMedia = {
+    ...media,
+    A: { ...media.A, durationSec: 0.5 },
+    X: { ...media.X, durationSec: 0.5 },
+    B: { ...media.B, durationSec: 0.5 },
+    Y: { ...media.Y, durationSec: 1 },
+  };
+
+  // Three 1 s clips: A, Y, B, X -> A (0..0.5), X (1..1.5), B (1.5..2), Y (2..3) without truncating Y.
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'AYBX' };
+    const { doc, body } = stitchCase({
+      id: `reordered-overflow-around-standalone-3x1s-${mode}`,
+      shots: 'A1 C- D- X- Y-',
+      silent: 'CD',
+      clips: '123',
+      voices: 'AYBX',
+      ...modeField,
+      sub: 'A/C/D',
+      voice: 'A/X~B/Y~Y',
+    }, canvas, shortMedia);
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const label = `${mode} 3x1s AYBX`;
+    assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+    assert.equal(audible(pcm, 1), 'X', label + ': X at 1 s');
+    assert.equal(audible(pcm, 1.5), 'B', label + ': B at 1.5 s');
+    assert.equal(audible(pcm, 2), 'Y', label + ': Y starts at 2 s');
+    assert.equal(audible(pcm, 2.5), 'Y', label + ': Y mid at 2.5 s');
+    assert.equal(audible(pcm, 2.8), 'Y', label + ': Y tail at 2.8 s');
+  }
+
+  // [1 s, 3 s, 1 s] clips with 2.5 s Y: A (0..0.5), X (1..1.5), B (1.5..2), Y (2..4.5).
+  const clip2 = path.join(project.rootDir, media['2'].relativePath);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=3:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip2]);
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 2.5));
+  const longMedia = {
+    ...shortMedia,
+    '2': { ...media['2'], durationSec: 3 },
+    Y: { ...media.Y, durationSec: 2.5 },
+  };
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'AYBX' };
+    const { doc, body } = stitchCase({
+      id: `reordered-overflow-around-standalone-131-${mode}`,
+      shots: 'A1 C- D- X- Y-',
+      silent: 'CD',
+      clips: '123',
+      voices: 'AYBX',
+      ...modeField,
+      sub: 'A/C/D',
+      voice: 'A/X~B/Y',
+    }, canvas, longMedia);
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const label = `${mode} [1,3,1] AYBX`;
+    assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+    assert.equal(audible(pcm, 1), 'X', label + ': X at 1 s');
+    assert.equal(audible(pcm, 1.5), 'B', label + ': B at 1.5 s');
+    assert.equal(audible(pcm, 2), 'Y', label + ': Y starts at 2 s');
+    assert.equal(audible(pcm, 3.2), 'Y', label + ': Y mid at 3.2 s');
+    assert.equal(audible(pcm, 4.3), 'Y', label + ': Y tail at 4.3 s');
+    assert.equal(audible(pcm, 4.7), '', label + ': silent after Y ends');
+  }
+
+  // Already-ordered A, X, B, Y on [1 s, 3 s, 1 s] keeps B at the 4 s cut.
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'AXBY' };
+    const { doc, body } = stitchCase({
+      id: `already-ordered-overflow-around-standalone-131-${mode}`,
+      shots: 'A1 C- D- X- Y-',
+      silent: 'CD',
+      clips: '123',
+      voices: 'AXBY',
+      ...modeField,
+      sub: 'A/C/D',
+      voice: 'A/X/B~Y',
+    }, canvas, longMedia);
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const label = `${mode} [1,3,1] AXBY`;
+    assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+    assert.equal(audible(pcm, 1), 'X', label + ': X at 1 s');
+    assert.equal(audible(pcm, 1.5), '', label + ': silent at 1.5 s');
+    assert.equal(audible(pcm, 3.5), '', label + ': silent before 4 s cut');
+    assert.equal(audible(pcm, 4), 'B', label + ': B keeps 4 s cut');
+    assert.equal(audible(pcm, 4.5), 'Y', label + ': Y follows B at 4.5 s');
+  }
+});

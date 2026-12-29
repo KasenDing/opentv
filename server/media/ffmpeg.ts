@@ -991,21 +991,20 @@ export async function alignSequentialAudioTracks(clips: StitchClipInput[], track
     voiceDurs.set(i, audioDur);
     voiceSteps.set(i, Math.max(0.5, audioDur));
   }
-  const remainingSpeechSpan = (startIndex: number) => {
-    let span = 0;
-    let maxEnd = 0;
+  const reorderedTruncSpan = (startIndex: number): number | undefined => {
+    let span = 0, totalEnd = 0, reorderedEnd = 0, hasReordered = false;
     for (let j = startIndex; j < tracks.length; j++) {
       const dur = voiceDurs.get(j);
       if (dur === undefined) continue;
       if (j > startIndex && tracks[j].clipIndex !== undefined) break;
-      maxEnd = Math.max(maxEnd, span + dur);
+      const end = span + dur;
+      totalEnd = Math.max(totalEnd, end);
+      if (tracks[j].packIfTruncated) { hasReordered = true; reorderedEnd = Math.max(reorderedEnd, end); }
       span += voiceSteps.get(j)!;
     }
-    return maxEnd;
+    return hasReordered ? (tracks[startIndex].packIfTruncated ? totalEnd : reorderedEnd) : undefined;
   };
-  let voiceoverIdx = 0;
-  let nextVoiceoverSec = 0;
-  let sfxIdx = 0;
+  let voiceoverIdx = 0, nextVoiceoverSec = 0, sfxIdx = 0;
   const aligned: StitchAudioInput[] = [];
   for (let i = 0; i < tracks.length; i++) {
     const track = tracks[i];
@@ -1033,9 +1032,9 @@ export async function alignSequentialAudioTracks(clips: StitchClipInput[], track
     }
     const nextClip = clipStartTimes[voiceoverIdx];
     let pack = clipIdx === undefined && Boolean(track.packBeforeNextClip) && nextClip !== undefined;
-    if (!pack && clipIdx === undefined && Boolean(track.packIfTruncated) && nextClip !== undefined
-      && nextClip + remainingSpeechSpan(i) > totalClipSec + 1e-6) {
-      pack = true;
+    if (!pack && clipIdx === undefined && nextClip !== undefined) {
+      const needed = reorderedTruncSpan(i);
+      if (needed !== undefined && nextClip + needed > totalClipSec + 1e-6) pack = true;
     }
     const slotStart = pack ? nextVoiceoverSec : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
     const startSec = Math.max(nextVoiceoverSec, slotStart);
