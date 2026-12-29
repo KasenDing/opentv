@@ -6,7 +6,7 @@ import { isWorkflowSource } from '../../shared/media-refs.ts';
 import { BRAND } from '../../shared/brand.ts';
 import type { ZipFile } from 'yauzl';
 import { archiveEntries, extractFile, isSafeArchiveRelativePath, readDocument, withArchive } from './archive-reader.ts';
-import { addHiddenInteractivePosterFiles, collectInteractiveArchiveRecords, extractInteractiveArchiveStories, writeInteractiveArchiveStory } from './archive-interactive.ts';
+import { addHiddenInteractivePosterFiles, collectHiddenInteractivePosters, collectInteractiveArchiveRecords, extractInteractiveArchiveStories, writeInteractiveArchiveStory } from './archive-interactive.ts';
 export { MAX_ARCHIVE_BYTES } from './archive-reader.ts';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -402,6 +402,8 @@ async function projectArchive(
   // The directory walk skips child symlinks but still needs a trusted root.
   await store.resolveAssetAbsolutePath(projectId, 'assets');
   const existing = await listArchiveAssetFiles(project.rootDir, signal);
+  const hiddenPosters = await collectHiddenInteractivePosters(store, projectId, interactiveRecords, signal);
+  for (const rel of hiddenPosters.keys()) existing.add(rel);
   const referencedPaths = await assets.resolve(
     inlinedAssets.values(),
     mode === 'full' ? { full: true, existing, index: rawIndex } : { existing },
@@ -432,7 +434,7 @@ async function projectArchive(
   await addDirectoryToZip(rootFolder, project.rootDir, 'assets', serialize, {
     signal, assetTargets: referencedPaths, includeUnmappedAssets: mode === 'full',
   });
-  await addHiddenInteractivePosterFiles(rootFolder, store, projectId, interactiveRecords, signal);
+  addHiddenInteractivePosterFiles(rootFolder, hiddenPosters, referencedPaths, signal);
 
   for (const { absPath, targetRelPath } of inlinedAssets.values()) {
     if (rootFolder.file(targetRelPath)) throw new Error('Conflicting shared asset path in archive');

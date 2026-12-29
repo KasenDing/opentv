@@ -114,21 +114,21 @@ export async function collectInteractiveArchiveRecords(
   return records;
 }
 
-export async function addHiddenInteractivePosterFiles(
-  rootFolder: JSZip,
+export async function collectHiddenInteractivePosters(
   store: ProjectStore,
   projectId: string,
   records: Array<{ rel: string; story: Record<string, unknown> }>,
   signal?: AbortSignal,
-): Promise<void> {
-  if (!records.length) return;
+): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  if (!records.length) return files;
   const referenced = new Set<string>();
   for (const record of records) {
     visitInteractiveAssets(record.story, collectSafePaths(referenced));
   }
   for (const rel of referenced) {
     signal?.throwIfAborted();
-    if (!rel.startsWith('assets/interactive/') || rootFolder.file(rel)) continue;
+    if (!rel.startsWith('assets/interactive/')) continue;
     if (/^assets\/\.template-media(?:\/|$)/i.test(rel)) continue;
     const base = path.posix.basename(rel);
     if (!base.startsWith('.') || base === '.DS_Store') continue;
@@ -142,7 +142,22 @@ export async function addHiddenInteractivePosterFiles(
       return null;
     });
     if (!info?.isFile()) continue;
-    rootFolder.file(rel, Readable.from((async function* () {
+    files.set(rel, abs);
+  }
+  return files;
+}
+
+export function addHiddenInteractivePosterFiles(
+  rootFolder: JSZip,
+  hiddenPosters: ReadonlyMap<string, string>,
+  assetTargets?: ReadonlyMap<string, string>,
+  signal?: AbortSignal,
+): void {
+  for (const [rel, abs] of hiddenPosters) {
+    signal?.throwIfAborted();
+    const target = assetTargets?.get(rel) ?? rel;
+    if (rootFolder.file(target)) continue;
+    rootFolder.file(target, Readable.from((async function* () {
       yield* createReadStream(abs, { signal });
     })(), { objectMode: false }));
   }
