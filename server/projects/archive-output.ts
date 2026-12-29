@@ -1,11 +1,12 @@
 import type JSZip from 'jszip';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { readdir, stat } from 'node:fs/promises';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
 import { connectedImageAssets } from '../../shared/canvas-inputs.ts';
-import type { AssetRef, CanvasDocument, CanvasEdge, CanvasNode, MissingArchiveAsset } from '../../shared/types.ts';
+import type { AssetItem, AssetRef, CanvasDocument, CanvasEdge, CanvasNode, MissingArchiveAsset } from '../../shared/types.ts';
 import { archiveFileTarget, isArchiveMetadata } from './archive-reader.ts';
+import { readdir, stat } from './project-files.ts';
 import type { ProjectStore } from './store.ts';
 
 function safeAssetPath(value: string) {
@@ -46,6 +47,11 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
     if (data.imageMask) add(data.imageMask, 'relativePath');
     for (const ref of [...(data.inputAssets ?? []), ...(data.outputAssets ?? [])]) {
       if (!ref.sourceProjectId) add(ref, 'relativePath');
+    }
+    for (const take of data.takeHistory ?? []) {
+      for (const ref of take.outputAssets ?? []) {
+        if (!ref.sourceProjectId) add(ref, 'relativePath');
+      }
     }
     if (data.stage3d) {
       add(data.stage3d, 'glbRelativePath');
@@ -157,6 +163,39 @@ export function rewriteCanvasEditSources(
   }
 }
 
+export async function listArchiveAssetFiles(projectRoot: string, signal?: AbortSignal): Promise<Set<string>> {
+  const files = new Set<string>();
+  const walk = async (relPrefix: string) => {
+    const absDir = path.join(projectRoot, relPrefix);
+    if (!existsSync(absDir)) return;
+    for (const entry of await readdir(absDir, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const rel = `${relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) await walk(rel);
+      else if (entry.isFile()) files.add(rel);
+    }
+  };
+  await walk('assets');
+  return files;
+}
+
+export function mapAssetIndex(
+  index: Record<string, AssetItem>,
+  targets: ReadonlyMap<string, string>,
+  lightweight: boolean,
+): Record<string, AssetItem> {
+  const entries = lightweight
+    ? Object.entries(index).filter(([key, item]) => targets.has(key) || targets.has(item.relativePath))
+    : Object.entries(index);
+  return Object.fromEntries(
+    entries.map(([key, item]) => [
+      targets.get(key) ?? key,
+      { ...item, relativePath: targets.get(item.relativePath) ?? item.relativePath },
+    ]),
+  );
+}
+
 export function lightweightAssets(store: ProjectStore, projectId: string) {
   const targets = new Map<string, string>();
   const originals = new Map<string, string>();
@@ -174,7 +213,10 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     deferred.set(value, fields);
   };
 
-  async function resolve(inlined: Iterable<{ targetRelPath: string; targetRoot: string }>) {
+  async function resolve(
+    inlined: Iterable<{ targetRelPath: string; targetRoot: string }>,
+    full?: { existing: ReadonlySet<string>; index?: Record<string, AssetItem> },
+  ) {
     // Shared paths are already ZIP destinations, never local files to look up.
     const shared = new Map(Array.from(inlined, file => [file.targetRelPath, file]));
     const sources = new Map<string, string>();
@@ -186,11 +228,33 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
       sources.set(value, source);
     }
 
+    const candidates = new Set(sources.values());
+    const occupied = new Set(targets.keys());
+    if (full) {
+      for (const rel of full.existing) occupied.add(rel);
+      if (full.index) {
+        for (const [key, item] of Object.entries(full.index)) {
+          for (const rel of [key, item.relativePath]) {
+            if (full.existing.has(rel) && (rel.endsWith('.') || isArchiveMetadata(rel))) {
+              targets.set(rel, rel);
+              candidates.add(rel);
+            }
+          }
+        }
+      }
+      for (const rel of full.existing) {
+        if (rel.endsWith('.') && occupied.has(rel.slice(0, -1))) {
+          targets.set(rel, rel);
+          candidates.add(rel);
+        }
+      }
+    }
+
     // Decide after resolving every spelling, so a lone legacy trailing dot survives.
-    for (const source of new Set(sources.values())) {
+    for (const source of candidates) {
       const name = archiveFileTarget(source);
       if (!name) continue;
-      const alias = name !== source && targets.has(name);
+      const alias = name !== source && occupied.has(name);
       if (!alias && !isArchiveMetadata(source)) continue;
       // Write directly under the existing root so renames add no ZIP folders.
       const file = shared.get(source);

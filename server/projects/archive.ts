@@ -1,7 +1,7 @@
 import { cloneConnections } from './clone-connections.ts';
 import { visitCanvasMedia } from './canvas-assets.ts';
 import { copyFile, link, mkdir, rm, readdir, readFile, realpath, stat, inLibrary } from './project-files.ts';
-import { captureFirstEditImages, collectCanvasReferencedPaths, collectSafePaths, compression, compressedStream, lightweightAssets, resolvePaddedAsset, rewriteCanvasEditSources, type EditSourceRef } from './archive-output.ts';
+import { captureFirstEditImages, collectCanvasReferencedPaths, collectSafePaths, compression, compressedStream, lightweightAssets, listArchiveAssetFiles, mapAssetIndex, resolvePaddedAsset, rewriteCanvasEditSources, type EditSourceRef } from './archive-output.ts';
 import { isWorkflowSource } from '../../shared/media-refs.ts';
 import { BRAND } from '../../shared/brand.ts';
 import type { ZipFile } from 'yauzl';
@@ -37,7 +37,7 @@ import {
   readProjectFile,
 } from './schema.ts';
 
-function sessionDocument(data: Buffer, newProjectId?: string): AgentSession | undefined {
+function sessionDocument(data: Buffer, newProjectId?: string, assetTargets?: ReadonlyMap<string, string>): AgentSession | undefined {
   let session: AgentSession;
   try {
     session = JSON.parse(data.toString('utf8'));
@@ -53,7 +53,11 @@ function sessionDocument(data: Buffer, newProjectId?: string): AgentSession | un
   delete session.textTarget;
   for (const message of Array.isArray(session.messages) ? session.messages : []) {
     if (Array.isArray(message?.attachments)) {
-      message.attachments = message.attachments.map((asset) => storedAsset(asset, session.projectId));
+      message.attachments = message.attachments.map((asset) => {
+        const stored = storedAsset(asset, session.projectId);
+        const target = assetTargets?.get(stored.relativePath);
+        return target ? { ...stored, relativePath: target } : stored;
+      });
     }
   }
   if (newProjectId) session.projectId = newProjectId;
@@ -165,6 +169,7 @@ async function addDirectoryToZip(
     canvasFiles?: Set<string>;
     skipFiles?: Set<string>;
     assetTargets?: ReadonlyMap<string, string>;
+    includeUnmappedAssets?: boolean;
     missing?: MissingArchiveAsset[];
   } = {},
 ): Promise<void> {
@@ -185,7 +190,9 @@ async function addDirectoryToZip(
         continue;
       }
       if (rel.startsWith('assets/')) {
-        const target = opts.assetTargets ? opts.assetTargets.get(rel) : rel;
+        const target = opts.assetTargets
+          ? (opts.assetTargets.get(rel) ?? (opts.includeUnmappedAssets ? rel : undefined))
+          : rel;
         if (!target) continue;
         // Open each input only as JSZip consumes it, even with thousands of clips.
         zipFolder.file(target, Readable.from((async function* () {
@@ -196,7 +203,7 @@ async function addDirectoryToZip(
         if (opts.missing) checkCanvasAssets(canvas, name => !!zipFolder.file(name), opts.missing);
         zipFolder.file(rel, serialize(canvas));
       } else if (rel.startsWith('sessions/') && rel.endsWith('.json')) {
-        const session = sessionDocument(await readFile(full));
+        const session = sessionDocument(await readFile(full), undefined, opts.assetTargets);
         if (session !== undefined) zipFolder.file(rel, serialize(session));
       }
     }
@@ -316,7 +323,7 @@ async function projectArchive(
     if (!isCanonicalProjectId(ref.sourceProjectId) || (canAccessProject && !canAccessProject(ref.sourceProjectId))) {
       throw new MissingArchiveAssetsError([{ ...location, relativePath: ref.relativePath }]);
     }
-    const sourcePath = mode === 'lightweight' && ref.relativePath !== ref.relativePath.trim()
+    const sourcePath = ref.relativePath !== ref.relativePath.trim()
       ? await resolvePaddedAsset(store, ref.sourceProjectId, ref.relativePath).catch(() => {
           // fail-open: keep inaccessible shared references unresolved, as for an unpadded source.
           return null;
@@ -351,10 +358,8 @@ async function projectArchive(
     originalFirstImages: Array<EditSourceRef | undefined>;
   }> = [];
   const assets = lightweightAssets(store, projectId);
-  if (mode === 'lightweight') {
-    assets.add(project, 'coverAssetPath');
-    for (const entity of project.entities ?? []) assets.add(entity, 'refAssetPath');
-  }
+  assets.add(project, 'coverAssetPath');
+  for (const entity of project.entities ?? []) assets.add(entity, 'refAssetPath');
 
   for (const rel of canvasRelFiles) {
     signal?.throwIfAborted();
@@ -404,34 +409,31 @@ async function projectArchive(
       updatedNodes.push({ ...node, data });
     }
     const processedCanvas: CanvasDocument = { ...normalized, nodes: updatedNodes };
-    if (mode === 'lightweight') collectCanvasReferencedPaths(processedCanvas, assets.add);
+    collectCanvasReferencedPaths(processedCanvas, assets.add);
     processedCanvases.push({ rel, canvas: processedCanvas, originalFirstImages });
     processedCanvasFiles.add(rel);
   }
-  const interactiveRecords = await collectInteractiveArchiveRecords(project.rootDir, mode === 'lightweight' ? assets.add : undefined, signal);
-  const referencedPaths = await assets.resolve(inlinedAssets.values());
-  rootFolder.file('project.json', serialize(project));
+  const interactiveRecords = await collectInteractiveArchiveRecords(project.rootDir, assets.add, signal);
 
   const assetsIndexPath = path.join(project.rootDir, 'assets-index.json');
-  let mergedIndex: Record<string, AssetItem> | undefined;
+  let rawIndex: Record<string, AssetItem> | undefined;
   if (existsSync(assetsIndexPath)) {
     try {
-      const index = storedAssetIndex(await store.readAssetIndex(project.rootDir));
-      if (mode === 'lightweight') {
-        mergedIndex = Object.fromEntries(
-          Object.entries(index)
-            .filter(([key, item]) => referencedPaths.has(key) || referencedPaths.has(item.relativePath))
-            .map(([key, item]) => [referencedPaths.get(key) ?? key,
-              { ...item, relativePath: referencedPaths.get(item.relativePath) ?? item.relativePath }]),
-        );
-      } else {
-        mergedIndex = { ...index };
-      }
+      rawIndex = storedAssetIndex(await store.readAssetIndex(project.rootDir));
     } catch (error) {
       // A malformed optional index can be rebuilt. Version errors must still block export.
       if (!(error instanceof MalformedProjectFileError)) throw error;
     }
   }
+  // The directory walk skips child symlinks but still needs a trusted root.
+  await store.resolveAssetAbsolutePath(projectId, 'assets');
+  const referencedPaths = await assets.resolve(
+    inlinedAssets.values(),
+    mode === 'full' ? { existing: await listArchiveAssetFiles(project.rootDir, signal), index: rawIndex } : undefined,
+  );
+  rootFolder.file('project.json', serialize(project));
+
+  let mergedIndex = rawIndex ? mapAssetIndex(rawIndex, referencedPaths, mode === 'lightweight') : undefined;
   if (inlinedAssets.size > 0) {
     mergedIndex ??= {};
     for (const { targetRelPath, ref } of inlinedAssets.values()) {
@@ -452,10 +454,8 @@ async function projectArchive(
     rootFolder.file('assets-index.json', serialize(assetIndexDocument(mergedIndex)));
   }
 
-  // The directory walk skips child symlinks but still needs a trusted root.
-  await store.resolveAssetAbsolutePath(projectId, 'assets');
   await addDirectoryToZip(rootFolder, project.rootDir, 'assets', serialize, {
-    signal, assetTargets: mode === 'lightweight' ? referencedPaths : undefined,
+    signal, assetTargets: referencedPaths, includeUnmappedAssets: mode === 'full',
   });
   await addHiddenInteractivePosterFiles(rootFolder, store, projectId, interactiveRecords, signal);
 
@@ -484,14 +484,14 @@ async function projectArchive(
   if (missingAssets.length) throw new MissingArchiveAssetsError(missingAssets.map(assets.withSourcePath));
   // Only explicit local migrations carry history. Public downloads and MCP share the safe default.
   if (includeSessions) {
-    await addDirectoryToZip(rootFolder, project.rootDir, PORTABLE_SESSIONS, serialize, { signal });
+    await addDirectoryToZip(rootFolder, project.rootDir, PORTABLE_SESSIONS, serialize, { signal, assetTargets: referencedPaths });
     // Overlay current sessions by filename in the existing portable layout.
     // Never include other agent state or copy session JSON without redaction.
     const runtimeDir = path.join(project.rootDir, RUNTIME_SESSIONS);
     if (existsSync(runtimeDir)) {
       for (const entry of await readdir(runtimeDir, { withFileTypes: true })) {
         if (!entry.isFile() || entry.name.startsWith('.') || !entry.name.endsWith('.json')) continue;
-        const session = sessionDocument(await readFile(path.join(runtimeDir, entry.name), { signal }));
+        const session = sessionDocument(await readFile(path.join(runtimeDir, entry.name), { signal }), undefined, referencedPaths);
         if (session && `${session.id}.json` === entry.name && Array.isArray(session.messages)) {
           rootFolder.file(`${PORTABLE_SESSIONS}/${entry.name}`, serialize(session));
         }

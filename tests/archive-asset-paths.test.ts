@@ -820,3 +820,254 @@ test('edit sources follow the first connected image and read each edge a fixed n
     Array.from({ length: count }, (_, i) => `renamed/assets/first-${i}.png`));
   assert.ok(reads <= edges.length * 6, `${reads} reads for ${edges.length} edges`);
 });
+
+test('full export preserves referenced metadata-named images, index entries, and companion sources across two cycles (#1157)', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const files = [
+    ['assets/desktop.ini', makeValidPng(220, 40, 20)],
+    ['assets/__MACOSX/p.png', makeValidPng(20, 180, 60)],
+    ['assets/ok.png', makeValidPng(40, 80, 240)],
+    ['assets/sub/desktop.ini', makeValidPng(180, 120, 30)],
+    ['assets/mask.png', makeValidPng(10, 10, 10)],
+    ['assets/extra.png', makeValidPng(90, 90, 90)],
+  ] as const;
+  for (const [rel, png] of files) {
+    const abs = path.join(project.rootDir, rel);
+    await mkdir(path.dirname(abs), { recursive: true });
+    await writeFile(abs, png);
+  }
+  // Unreferenced genuine OS metadata on disk must not become a permanent project asset (#521).
+  await writeFile(path.join(project.rootDir, 'assets/Thumbs.db'), 'explorer-cache');
+  await writeFile(path.join(project.rootDir, 'assets/__MACOSX/._p.png'), 'resource-fork');
+
+  const indexed = files.slice(0, 5);
+  const refs = indexed.map(([relativePath], i) => ({
+    id: `img-${i}`, name: path.posix.basename(relativePath), kind: 'image' as const,
+    relativePath, createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+  }));
+  await store.updateAssetIndex(project, index => {
+    for (const ref of refs) index[ref.relativePath] = ref;
+  });
+  await store.updateProject(project.id, {
+    coverAssetPath: 'assets/desktop.ini',
+    entities: [entity('assets/__MACOSX/p.png')],
+  });
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: {
+      label: 'Image', nodeType: 'image', status: 'completed',
+      inputAssets: [refs[0], refs[1]],
+      outputAssets: [refs[0], refs[1], refs[2]],
+      takeHistory: [{ id: 'take-1', createdAt: project.createdAt, prompt: '', outputAssets: [refs[1]] }],
+      imageMask: { relativePath: refs[4].relativePath, source: refs[0].relativePath, imageCount: 2, route: 'test' },
+      imageExpand: { source: refs[0].relativePath, picture: { x: 0, y: 0, width: 1, height: 1 } },
+    },
+  }] });
+  const storyRel = 'interactive/story.json';
+  await mkdir(path.join(project.rootDir, 'interactive'), { recursive: true });
+  await writeFile(path.join(project.rootDir, storyRel), JSON.stringify({
+    startNodeId: 'start',
+    nodes: [{ id: 'start', media: { assetPath: 'assets/__MACOSX/p.png', posterPath: 'assets/desktop.ini' } }],
+  }));
+
+  // Snapshot the original project files to verify export never mutates the source project.
+  const originalProjectJson = await readFile(path.join(project.rootDir, 'project.json'), 'utf8');
+  const originalCanvasJson = await readFile(path.join(project.rootDir, project.canvases[0].file), 'utf8');
+  const originalIndexJson = await readFile(path.join(project.rootDir, 'assets-index.json'), 'utf8');
+
+  let current = project;
+  for (let round = 0; round < 2; round++) {
+    const { buffer } = await exportProjectZip(store, current.id);
+    if (round === 0) {
+      assert.equal(await readFile(path.join(project.rootDir, 'project.json'), 'utf8'), originalProjectJson);
+      assert.equal(await readFile(path.join(project.rootDir, project.canvases[0].file), 'utf8'), originalCanvasJson);
+      assert.equal(await readFile(path.join(project.rootDir, 'assets-index.json'), 'utf8'), originalIndexJson);
+      for (const [rel, png] of files) assert.deepEqual(await readFile(path.join(project.rootDir, rel)), png);
+    }
+    await rm(current.rootDir, { recursive: true });
+
+    const imported = await importProjectZip(store, buffer);
+    assert.equal(imported.missingAssets, undefined);
+    const index = await store.readAssetIndex(imported.project.rootDir);
+    const data = imported.canvas.nodes[0].data;
+    const saved = data.outputAssets!;
+    assert.equal(saved.length, 3);
+    const [desktopRel, macRel, okRel] = saved.map(ref => ref.relativePath);
+    assert.equal(okRel, 'assets/ok.png');
+    assert.equal(imported.project.coverAssetPath, desktopRel);
+    assert.equal(imported.project.entities?.[0].refAssetPath, macRel);
+    assert.equal(data.inputAssets?.[0].relativePath, desktopRel);
+    assert.equal(data.inputAssets?.[1].relativePath, macRel);
+    assert.equal(data.takeHistory?.[0].outputAssets?.[0].relativePath, macRel);
+    assert.equal(data.imageMask?.source, desktopRel);
+    assert.equal(data.imageExpand?.source, desktopRel);
+    const story = JSON.parse(await readFile(path.join(imported.project.rootDir, storyRel), 'utf8'));
+    assert.equal(story.nodes[0].media.assetPath, macRel);
+    assert.equal(story.nodes[0].media.posterPath, desktopRel);
+
+    // Every referenced and indexed asset resolves to the exact intended bytes.
+    assert.equal(Object.keys(index).length, 5);
+    const unplacedKey = Object.entries(index).find(([, item]) => item.id === 'img-3')?.[0];
+    assert.ok(unplacedKey);
+    for (const [rel, expectedBytes] of [
+      [desktopRel, files[0][1]],
+      [macRel, files[1][1]],
+      [okRel, files[2][1]],
+      [unplacedKey, files[3][1]],
+      ['assets/mask.png', files[4][1]],
+    ] as const) {
+      assert.equal(index[rel]?.relativePath, rel);
+      assert.deepEqual(await readFile(path.join(imported.project.rootDir, rel)), expectedBytes);
+    }
+    // Unreferenced ordinary asset is preserved in full export, while genuine OS metadata is dropped.
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, 'assets/extra.png')), files[5][1]);
+    await assert.rejects(readFile(path.join(imported.project.rootDir, 'assets/Thumbs.db')), { code: 'ENOENT' });
+    await assert.rejects(readFile(path.join(imported.project.rootDir, 'assets/__MACOSX/._p.png')), { code: 'ENOENT' });
+    current = imported.project;
+  }
+});
+
+for (const shared of [false, true]) {
+  for (const names of [
+    ['hero.', 'hero'],
+    ['desktop.ini', '__MACOSX/p.png', 'ok.png'],
+    ['__MACOSX/hero/p.png', 'hero'],
+    ['__MACOSX/p.' + 'x'.repeat(219), '__MACOSX/p.' + '界'.repeat(73)],
+  ]) {
+    test(`full ${shared ? 'shared' : 'local'} media survives two exports: ${names.join(', ')}`, async t => {
+      const { store, project, canvas } = await fixture(t);
+      const source = shared ? (await store.createProject({ name: 'Source' })).project : project;
+      const images = names.map((_, i) => makeValidPng(80 * i, 64, 0));
+      const refs = [];
+      for (const [i, name] of names.entries()) {
+        const relativePath = 'assets/' + name;
+        const file = path.join(source.rootDir, relativePath);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, images[i]);
+        const item = {
+          id: String(i), name, kind: 'image' as const, relativePath, createdAt: source.createdAt,
+          projectId: source.id, projectName: source.name, source: 'local' as const,
+        };
+        await store.updateAssetIndex(source, index => { index[relativePath] = item; });
+        refs.push({ ...item, sourceProjectId: shared ? source.id : undefined });
+      }
+      await store.updateCanvas(project.id, canvas.id, { nodes: [{
+        id: 'image', type: 'image', position: { x: 0, y: 0 },
+        data: { label: 'Image', nodeType: 'image', status: 'completed', outputAssets: refs },
+      }] });
+
+      let current = project;
+      for (let round = 0; round < 2; round++) {
+        const { buffer } = await exportProjectZip(store, current.id);
+        if (shared && !round) await rm(source.rootDir, { recursive: true });
+        await rm(current.rootDir, { recursive: true });
+        const zip = await JSZip.loadAsync(buffer);
+        const root = zip.file(/\/project\.json$/)[0].name.slice(0, -'project.json'.length);
+        const index = JSON.parse(await zip.file(root + 'assets-index.json')!.async('string'));
+        const imported = await importProjectZip(store, buffer);
+        assert.equal(imported.missingAssets, undefined);
+        const saved = imported.canvas.nodes[0].data.outputAssets!;
+        assert.equal(saved.length, names.length);
+        for (const [i, ref] of saved.entries()) {
+          const rel = ref.relativePath;
+          assert.equal(ref.sourceProjectId, undefined);
+          assert.ok(Buffer.byteLength(path.posix.basename(rel)) <= 255);
+          assert.equal(index[rel].relativePath, rel);
+          assert.deepEqual(await zip.file(root + rel)?.async('nodebuffer'), images[i]);
+          assert.deepEqual(await readFile(path.join(imported.project.rootDir, rel)), images[i]);
+        }
+        current = imported.project;
+      }
+    });
+  }
+}
+
+test('full export preserves a lone legacy trailing-dot asset and avoids collision with an unreferenced sibling', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const legacyPng = makeValidPng(15, 200, 100);
+  const collidingPng = makeValidPng(200, 15, 100);
+  const siblingPng = makeValidPng(100, 15, 200);
+  await writeFile(path.join(project.rootDir, 'assets/legacy.'), legacyPng);
+  await writeFile(path.join(project.rootDir, 'assets/hero.'), collidingPng);
+  await writeFile(path.join(project.rootDir, 'assets/hero'), siblingPng);
+  const refs = [
+    { id: 'legacy', name: 'legacy.', kind: 'image' as const, relativePath: 'assets/legacy.', createdAt: project.createdAt,
+      projectId: project.id, projectName: project.name, source: 'local' as const },
+    { id: 'hero-dot', name: 'hero.', kind: 'image' as const, relativePath: 'assets/hero.', createdAt: project.createdAt,
+      projectId: project.id, projectName: project.name, source: 'local' as const },
+  ];
+  await store.updateAssetIndex(project, index => {
+    for (const ref of refs) index[ref.relativePath] = ref;
+  });
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: { label: 'Image', nodeType: 'image', status: 'completed', outputAssets: refs },
+  }] });
+
+  const { buffer } = await exportProjectZip(store, project.id);
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  assert.equal(imported.missingAssets, undefined);
+  const [legacyRef, heroDotRef] = imported.canvas.nodes[0].data.outputAssets!;
+  assert.equal(legacyRef.relativePath, 'assets/legacy.');
+  assert.notEqual(heroDotRef.relativePath, 'assets/hero.');
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, legacyRef.relativePath)), legacyPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, heroDotRef.relativePath)), collidingPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, 'assets/hero')), siblingPng);
+});
+
+test('missing full-export metadata images keep their original path on retry', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const relativePath = 'assets/desktop.ini';
+  const ref = { id: 'hero', name: 'Hero', kind: 'image' as const, relativePath, createdAt: project.createdAt };
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: { label: 'Image', nodeType: 'image', status: 'completed', inputAssets: [ref] },
+  }] });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(exportProjectZip(store, project.id), {
+      missingAssets: [{ canvasId: canvas.id, canvasName: canvas.name, nodeId: 'image', nodeLabel: 'Image', relativePath }],
+    });
+  }
+});
+
+test('full backup-with-sessions updates session attachment paths for renamed metadata assets', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const png = makeValidPng(10, 120, 200);
+  await writeFile(path.join(project.rootDir, 'assets/desktop.ini'), png);
+  const ref = {
+    id: 'a1', name: 'desktop.ini', kind: 'image' as const, relativePath: 'assets/desktop.ini',
+    createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+  };
+  await store.updateAssetIndex(project, index => { index[ref.relativePath] = ref; });
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: { label: 'Image', nodeType: 'image', status: 'completed', outputAssets: [ref] },
+  }] });
+  await writeFile(path.join(project.rootDir, 'sessions/s1.json'), JSON.stringify({
+    id: 's1', projectId: project.id, messages: [{ id: 'm1', role: 'user', content: 'hi', createdAt: project.createdAt, attachments: [ref] }],
+  }));
+
+  const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const renamed = imported.canvas.nodes[0].data.outputAssets![0].relativePath;
+  const session = JSON.parse(await readFile(path.join(imported.project.rootDir, 'sessions/s1.json'), 'utf8'));
+  assert.equal(session.messages[0].attachments[0].relativePath, renamed);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, renamed)), png);
+});
+
+for (const filename of ['12:34.png', 'old..']) {
+  test('full export preserves #451 archive filename restrictions for ' + filename, { skip: process.platform === 'win32' }, async t => {
+    const { store, project, canvas } = await fixture(t);
+    const relativePath = 'assets/' + filename;
+    await writeFile(path.join(project.rootDir, relativePath), makeValidPng(1, 2, 3));
+    const ref = { id: 'bad', name: filename, kind: 'image' as const, relativePath, createdAt: project.createdAt };
+    await store.updateCanvas(project.id, canvas.id, { nodes: [{
+      id: 'image', type: 'image', position: { x: 0, y: 0 },
+      data: { label: 'Image', nodeType: 'image', status: 'completed', outputAssets: [ref] },
+    }] });
+    const { buffer } = await exportProjectZip(store, project.id);
+    await assert.rejects(importProjectZip(store, buffer), /Unsafe path in archive/);
+  });
+}
