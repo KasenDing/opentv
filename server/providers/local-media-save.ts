@@ -5,6 +5,7 @@ import path from 'node:path';
 import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, stat as statDirectory, writeFile } from '../projects/project-files.ts';
 import { assertActiveLibrary } from '../projects/library-scope.ts';
 import { renameWithRetry } from '../rename-with-retry.ts';
+import { withMediaSaveLocks } from './local-media-locks.ts';
 import type { MediaGenerationResult } from './store.ts';
 
 type Save = () => Promise<MediaGenerationResult>;
@@ -350,8 +351,21 @@ export async function saveLocalMedia(result: MediaGenerationResult, target?: str
         }
         nextKeys = refreshed.keys;
         if (keys.size === nextKeys.size && [...keys].every(key => nextKeys.has(key))) {
-          await publish(initial.destinations, keys);
-          break;
+          const dirs = new Set(initial.destinations.map(file => path.dirname(file.target)));
+          let staleKeys: Set<string> | undefined;
+          await withMediaSaveLocks(dirs, initial.destinations.map(file => file.target), async () => {
+            const locked = await resolveBatch();
+            if (initial.destinations.some((file, i) => file.target !== locked.destinations[i].target)) {
+              throw new Error('The file destination changed during the save.');
+            }
+            if (keys.size !== locked.keys.size || [...keys].some(key => !locked.keys.has(key))) {
+              staleKeys = locked.keys;
+              return;
+            }
+            await publish(initial.destinations, keys);
+          });
+          if (!staleKeys) break;
+          nextKeys = staleKeys;
         }
         if (attempt >= 8) throw Object.assign(new Error('Media destinations kept changing.'), { code: 'EAGAIN' });
       } finally {
