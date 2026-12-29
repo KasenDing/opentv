@@ -2,10 +2,11 @@ import { constants, type Stats } from 'node:fs';
 import { access, chmod, readlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, stat as statDirectory, writeFile } from '../projects/project-files.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, stat as statDirectory, unlink, writeFile } from '../projects/project-files.ts';
 import { assertActiveLibrary } from '../projects/library-scope.ts';
 import { renameWithRetry } from '../rename-with-retry.ts';
-import { extractCrossProcessLockKeys, MEDIA_LOCK_TIMEOUT_MS, withCrossProcessMediaLocks } from './local-media-locks.ts';
+import { extractCrossProcessLockKeys, MEDIA_LOCK_TIMEOUT_MS, withCrossProcessMediaLocks, withMediaRollbackPriority } from './local-media-locks.ts';
 import type { MediaGenerationResult } from './store.ts';
 
 type Save = () => Promise<MediaGenerationResult>;
@@ -131,10 +132,52 @@ async function readBackup(source: FileHandle, start: number, end: number, visit:
   }
 }
 
+const ROLLBACK_CHUNK_BYTES = 1024 * 1024;
+const ROLLBACK_FD_RETRIES = 20;
+const ROLLBACK_FD_RETRY_MS = 15;
+
+function isFdExhausted(error: unknown) {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === 'EMFILE' || code === 'ENFILE';
+}
+
+async function openForRollback(target: string, flags: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await open(target, flags);
+    } catch (error) {
+      if (!isFdExhausted(error) || attempt >= ROLLBACK_FD_RETRIES) throw error;
+      await delay(ROLLBACK_FD_RETRY_MS);
+    }
+  }
+}
+
+async function readBackupSlice(backup: string, expectedSize: number, start: number, end: number) {
+  const source = await openForRollback(backup, 'r');
+  try {
+    if ((await source.stat()).size !== expectedSize) throw new Error('The file backup changed size.');
+    const length = end - start;
+    const buffer = Buffer.allocUnsafe(length);
+    for (let offset = 0; offset < length;) {
+      const { bytesRead } = await source.read(buffer, offset, length - offset, start + offset);
+      if (!bytesRead) throw new Error('The file backup ended early.');
+      offset += bytesRead;
+    }
+    return buffer;
+  } finally {
+    await source.close();
+  }
+}
+
 // Keep the original inode and ACL. A delayed write error can first surface
 // on close, so both publication and rollback must await it before succeeding.
-async function withExisting(target: string, expected: Stats, write: (handle: FileHandle) => Promise<void>) {
-  const handle = await open(target, 'r+');
+async function withExisting(
+  target: string,
+  expected: Stats,
+  write: (handle: FileHandle) => Promise<void>,
+  openTarget: (file: string, flags: string) => Promise<FileHandle> = open,
+) {
+  const handle = await openTarget(target, 'r+');
   try {
     const opened = await handle.stat();
     if (opened.dev !== expected.dev || opened.ino !== expected.ino) throw new Error('The file destination changed.');
@@ -143,6 +186,65 @@ async function withExisting(target: string, expected: Stats, write: (handle: Fil
     await write(handle);
   } finally {
     await handle.close();
+  }
+}
+
+// Stream backup verification and restoration with at most one open descriptor at
+// a time so rollback still completes when the process is down to a single FD.
+async function restoreExistingSingleFd(
+  file: Destination,
+  previous: Stats,
+  backup: string,
+  written: number,
+  truncated: boolean,
+  expected: Stats,
+  size: number,
+) {
+  const checkBackup = await openForRollback(backup, 'r');
+  try {
+    if ((await checkBackup.stat()).size !== previous.size) throw new Error('The file backup changed size.');
+  } finally {
+    await checkBackup.close();
+  }
+  await withExisting(file.target, expected, handle => checkBytes(handle, file.buffer.subarray(0, written)), openForRollback);
+  if (!truncated) {
+    for (let pos = written; pos < previous.size; pos += ROLLBACK_CHUNK_BYTES) {
+      const bytes = await readBackupSlice(backup, previous.size, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, previous.size));
+      await withExisting(file.target, expected, handle => checkBytes(handle, bytes, pos), openForRollback);
+    }
+  }
+  const restore = truncated ? previous.size : Math.min(previous.size, written);
+  let current = expected;
+  for (let pos = 0; pos < restore; pos += ROLLBACK_CHUNK_BYTES) {
+    const bytes = await readBackupSlice(backup, previous.size, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, restore));
+    await withExisting(file.target, current, async handle => {
+      const end = Math.min(pos + bytes.length, written);
+      if (pos < end) await checkBytes(handle, file.buffer.subarray(pos, end), pos);
+      await guards(file.target, current).beforeRename();
+      assertActiveLibrary();
+      await writeBytes(handle, bytes, pos);
+      current = await handle.stat();
+      if (current.size !== Math.max(size, pos + bytes.length)) throw new Error('The file changed during rollback.');
+    }, openForRollback);
+  }
+  let restored = current;
+  await withExisting(file.target, current, async handle => {
+    if (previous.size < written) {
+      await checkBytes(handle, file.buffer.subarray(previous.size, written), previous.size);
+    }
+    await guards(file.target, current).beforeRename();
+    assertActiveLibrary();
+    await handle.truncate(previous.size);
+    restored = await handle.stat();
+    if (restored.size !== previous.size) throw new Error('The restored file changed size.');
+    await guards(file.target, restored).beforeRename();
+  }, openForRollback);
+  for (let pos = 0; pos < previous.size; pos += ROLLBACK_CHUNK_BYTES) {
+    const bytes = await readBackupSlice(backup, previous.size, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, previous.size));
+    await withExisting(file.target, restored, async handle => {
+      await checkBytes(handle, bytes, pos);
+      await guards(file.target, restored).beforeRename();
+    }, openForRollback);
   }
 }
 
@@ -157,18 +259,22 @@ async function updateExisting(file: Destination, previous: Stats, backup: string
     const size = truncated ? written : Math.max(previous.size, written);
     if (after.size !== size) throw new Error('The file was edited during the save.');
     const expected = after;
-    const source = await open(backup, 'r');
+    let source: FileHandle | undefined;
+    let entered = false;
     try {
+      source = await openForRollback(backup, 'r');
       if ((await source.stat()).size !== previous.size) throw new Error('The file backup changed size.');
+      const backupSource = source;
       await withExisting(file.target, expected, async handle => {
+        entered = true;
         await checkBytes(handle, file.buffer.subarray(0, written));
         if (!truncated) {
-          await readBackup(source, written, previous.size, (bytes, position) => checkBytes(handle, bytes, position));
+          await readBackup(backupSource, written, previous.size, (bytes, position) => checkBytes(handle, bytes, position));
         }
         // Before truncation, the verified tail is already in place.
         const restore = truncated ? previous.size : Math.min(previous.size, written);
         let current = expected;
-        await readBackup(source, 0, restore, async (bytes, position) => {
+        await readBackup(backupSource, 0, restore, async (bytes, position) => {
           // A slow backup read gives other writers time to edit the next range,
           // even without changing size or mtime. Only overwrite our own bytes.
           const end = Math.min(position + bytes.length, written);
@@ -189,11 +295,22 @@ async function updateExisting(file: Destination, previous: Stats, backup: string
         // Keep the backup unless the complete destination still matches it.
         const restored = await handle.stat();
         if (restored.size !== previous.size) throw new Error('The restored file changed size.');
-        await readBackup(source, 0, previous.size, (bytes, position) => checkBytes(handle, bytes, position));
+        await readBackup(backupSource, 0, previous.size, (bytes, position) => checkBytes(handle, bytes, position));
         await guards(file.target, restored).beforeRename();
       });
+    } catch (error) {
+      if (!entered && isFdExhausted(error)) {
+        if (source) {
+          const toClose = source;
+          source = undefined;
+          await toClose.close();
+        }
+        await restoreExistingSingleFd(file, previous, backup, written, truncated, expected, size);
+        return;
+      }
+      throw error;
     } finally {
-      await source.close();
+      if (source) await source.close();
     }
   });
   await withExisting(file.target, previous, async handle => {
@@ -216,7 +333,7 @@ function undoNewFile(file: Destination, next: string, staged: Stats) {
     // Recheck the bytes on every retry. An editor can preserve size and mtime.
     async verifySource() {
       await check.beforeRename();
-      const handle = await open(file.target, 'r');
+      const handle = await openForRollback(file.target, 'r');
       try {
         await checkBytes(handle, file.buffer);
       } finally {
@@ -228,9 +345,30 @@ function undoNewFile(file: Destination, next: string, staged: Stats) {
 
 async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
   const stages = new Map<string, string>();
+  const stagedFiles: string[] = [];
   const identities = new Set<string>();
   const files = [];
+  let firstBackup: string | undefined;
+  let reserve: FileHandle | undefined;
+  let reservePath: string | undefined;
   let keepBackups = false;
+  const closeReserve = async () => {
+    const handle = reserve;
+    const extra = reservePath;
+    reserve = undefined;
+    reservePath = undefined;
+    try {
+      if (handle) await handle.close();
+    } finally {
+      if (extra) {
+        await unlink(extra).catch(error => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            console.warn('Could not remove the temporary media reserve file.');
+          }
+        });
+      }
+    }
+  };
   try {
     for (const [i, output] of outputs.entries()) {
       const { target } = output;
@@ -260,6 +398,8 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
         await access(target, constants.R_OK | constants.W_OK);
         const backup = path.join(stage, i + '.old');
         await copyFile(target, backup, constants.COPYFILE_FICLONE);
+        stagedFiles.push(backup);
+        firstBackup ??= backup;
         // The copy belongs to the writer, who may only have group access to the source.
         if (process.platform !== 'win32') {
           assertActiveLibrary();
@@ -270,7 +410,20 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
       } else {
         const next = path.join(stage, String(i));
         await writeFile(next, output.buffer, { flag: 'wx' });
+        stagedFiles.push(next);
         files.push({ ...output, previous, next, staged: await lstat(next) });
+      }
+    }
+
+    // Hold one descriptor before mutating any destination so rollback still has
+    // a guaranteed descriptor slot if the process hits EMFILE mid-batch.
+    if (firstBackup) {
+      reserve = await open(firstBackup, 'r');
+    } else if (files.length > 1) {
+      const stageDir = stages.values().next().value;
+      if (stageDir) {
+        reservePath = path.join(stageDir, '.reserve');
+        reserve = await open(reservePath, 'wx');
       }
     }
 
@@ -291,22 +444,38 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
         }
       }
     } catch (error) {
-      for (const restore of undo.reverse()) {
-        try {
-          await restore();
-        } catch {
-          // Never delete the remaining originals when a restore itself fails.
-          keepBackups = true;
+      await withMediaRollbackPriority(async () => {
+        await closeReserve();
+        for (const restore of undo.reverse()) {
+          try {
+            await restore();
+          } catch {
+            // Never delete the remaining originals when a restore itself fails.
+            keepBackups = true;
+          }
         }
-      }
+      });
       if (keepBackups) throw new RollbackError('Media rollback failed. The destination may be incomplete. Check .opentv-media- folders in the output or system temporary directory for backups.', { cause: error });
       throw error;
     }
   } finally {
+    await closeReserve().catch(() => {
+      console.warn('Could not close the temporary media reserve descriptor.');
+    });
     if (!keepBackups) {
+      for (const stagedFile of stagedFiles) {
+        await unlink(stagedFile).catch(error => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            console.warn('Could not remove a temporary media save file.');
+          }
+        });
+      }
       for (const stage of stages.values()) {
-        await rm(stage, { recursive: true, force: true }).catch(() => {
-          console.warn('Could not remove the temporary media save directory.');
+        await rmdir(stage).catch(async error => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+          await rm(stage, { recursive: true, force: true }).catch(() => {
+            console.warn('Could not remove the temporary media save directory.');
+          });
         });
       }
     }
