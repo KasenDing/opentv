@@ -1,12 +1,34 @@
 import { checkHttpMcpEndpoint, type McpCheckResult } from './doctor.ts';
+import type { InspectMcpHostsResult } from './client-settings.ts';
 import { McpSetupError } from './hosts.ts';
 import type { McpSession } from './session.ts';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 export interface SavedHttpEndpointRecord {
   transport?: 'stdio' | 'http';
   endpoint?: string;
   desktopEndpoint?: string;
   chosenEndpoint?: boolean;
+}
+
+export function normalizeMcpEndpoint(value?: string): string | undefined {
+  const trimmed = value?.trim().replace(/\/+$/, '');
+  if (!trimmed) return undefined;
+  const parsed = URL.parse(trimmed);
+  if (
+    parsed &&
+    parsed.protocol === 'http:' &&
+    LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) &&
+    parsed.pathname === '/mcp' &&
+    !parsed.username &&
+    !parsed.password &&
+    !parsed.search &&
+    !parsed.hash
+  ) {
+    return `${parsed.origin}${parsed.pathname}`;
+  }
+  return trimmed;
 }
 
 export function validateLoopbackMcpEndpoint(rawUrl: string): string {
@@ -16,11 +38,12 @@ export function validateLoopbackMcpEndpoint(rawUrl: string): string {
   } catch {
     throw new McpSetupError('MCP_ENDPOINT_INVALID', `Invalid MCP endpoint URL: ${rawUrl}`, 400);
   }
-  const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
   if (
     parsed.protocol !== 'http:' ||
-    !allowedHosts.has(parsed.hostname.toLowerCase()) ||
+    !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) ||
     parsed.pathname !== '/mcp' ||
+    parsed.username ||
+    parsed.password ||
     parsed.search ||
     parsed.hash
   ) {
@@ -30,7 +53,7 @@ export function validateLoopbackMcpEndpoint(rawUrl: string): string {
       400,
     );
   }
-  return parsed.toString();
+  return `${parsed.origin}${parsed.pathname}`;
 }
 
 export function parseOptionalLoopbackMcpEndpoint(raw: unknown): string | undefined {
@@ -49,10 +72,9 @@ export function resolveSetupEndpoint(options: {
   defaultEndpoint: string;
   saved?: SavedHttpEndpointRecord;
 }): { endpoint: string; chosen: boolean } {
-  const normalize = (value?: string) => value?.trim().replace(/\/+$/, '') || undefined;
-  const requested = normalize(options.endpoint);
-  const sessionEndpoint = normalize(options.sessionEndpoint);
-  const automatic = sessionEndpoint ?? normalize(options.studioEndpoint) ?? options.defaultEndpoint;
+  const requested = normalizeMcpEndpoint(options.endpoint);
+  const sessionEndpoint = normalizeMcpEndpoint(options.sessionEndpoint);
+  const automatic = sessionEndpoint ?? normalizeMcpEndpoint(options.studioEndpoint) ?? options.defaultEndpoint;
   if (options.transport !== 'http') {
     return { endpoint: requested ?? automatic, chosen: false };
   }
@@ -60,7 +82,7 @@ export function resolveSetupEndpoint(options: {
     return { endpoint: requested, chosen: requested !== sessionEndpoint };
   }
   const savedEndpoint = options.saved?.transport === 'http' && options.saved.chosenEndpoint
-    ? normalize(options.saved.endpoint)
+    ? normalizeMcpEndpoint(options.saved.endpoint)
     : undefined;
   if (savedEndpoint) {
     return { endpoint: savedEndpoint, chosen: true };
@@ -87,4 +109,91 @@ export async function verifyHttpMcpEndpoint(
     };
   }
   return checkHttpMcpEndpoint(target, { session });
+}
+
+interface StoredVerificationFailure {
+  transport: 'stdio' | 'http';
+  endpoint: string;
+  configFile?: string;
+  updatedAt?: string;
+  reason: string;
+}
+
+export function createVerificationFailureTracker() {
+  const failures = new Map<string, StoredVerificationFailure>();
+
+  const matches = (
+    failure: StoredVerificationFailure,
+    current: { transport?: 'stdio' | 'http'; endpoint?: string; configFile?: string; updatedAt?: string },
+  ) =>
+    current.transport === failure.transport &&
+    (!failure.configFile || current.configFile === failure.configFile) &&
+    current.updatedAt === failure.updatedAt &&
+    (failure.transport !== 'http' || !current.endpoint || current.endpoint === failure.endpoint);
+
+  return {
+    record(
+      setup: { host: string; transport: 'stdio' | 'http'; endpoint: string; configFile?: string; updatedAt?: string },
+      verification: McpCheckResult | null,
+    ) {
+      if (!verification) {
+        const existing = failures.get(setup.host);
+        if (existing && !matches(existing, setup)) failures.delete(setup.host);
+        return;
+      }
+      if (verification.ok) {
+        failures.delete(setup.host);
+        return;
+      }
+      failures.set(setup.host, {
+        transport: setup.transport,
+        endpoint: setup.endpoint,
+        configFile: setup.configFile,
+        updatedAt: setup.updatedAt,
+        reason: verification.error || `Verification failed for ${verification.target || setup.endpoint}.`,
+      });
+    },
+    clear(host: string) {
+      failures.delete(host);
+    },
+    clearAll() {
+      failures.clear();
+    },
+    clearEndpoint(endpoint: string) {
+      const normalized = normalizeMcpEndpoint(endpoint);
+      if (!normalized) return;
+      for (const [host, failure] of failures) {
+        if (failure.transport === 'http' && failure.endpoint === normalized) failures.delete(host);
+      }
+    },
+    apply(report: InspectMcpHostsResult): string[] {
+      const active: string[] = [];
+      for (const [host, failure] of failures) {
+        const summary = report.hosts[host];
+        const currentEndpoint = report.clientEndpoints?.[host];
+        if (
+          !summary ||
+          summary.status === 'not_installed' ||
+          summary.status === 'external_conflict' ||
+          !matches(failure, {
+            transport: summary.transport,
+            endpoint: currentEndpoint,
+            configFile: summary.configFile,
+            updatedAt: summary.updatedAt,
+          })
+        ) {
+          failures.delete(host);
+          continue;
+        }
+        if (summary.status === 'connected' || summary.status === 'handoff_ready') {
+          summary.status = 'outdated';
+        }
+        if (!summary.reason?.includes(failure.reason)) {
+          summary.reason = summary.reason ? `${summary.reason} ${failure.reason}` : failure.reason;
+        }
+        active.push(host);
+      }
+      return active;
+    },
+  };
 }

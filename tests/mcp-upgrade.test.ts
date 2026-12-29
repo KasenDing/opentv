@@ -78,11 +78,12 @@ test('ambiguous legacy ports stay outdated while explicit chosen endpoints remai
   const file = path.join(opts.root, samples.cursor);
   await setupMcpHost({ ...other, host: 'cursor', endpoint, transport: 'http' });
   const original = await readFile(file, 'utf8');
-  assert.equal((await inspectMcpHostStatuses(opts)).hosts.cursor.status, 'connected');
+  assert.equal((await inspectMcpHostStatuses(other)).hosts.cursor.status, 'connected');
+  assert.equal((await inspectMcpHostStatuses(opts)).hosts.cursor.status, 'outdated');
   await syncInstalledMcpHosts(opts);
   assert.equal(await readFile(file, 'utf8'), original);
   await writeFile(file, JSON.stringify({ mcpServers: { opentv: { url: 'http://127.0.0.1:49999/mcp' } } }));
-  assert.equal((await inspectMcpHostStatuses(opts)).hosts.cursor.status, 'external_conflict');
+  assert.equal((await inspectMcpHostStatuses(other)).hosts.cursor.status, 'external_conflict');
 });
 
 test('one read-only skill leaves other skills and HTTP migration writable and can be retried', async t => {

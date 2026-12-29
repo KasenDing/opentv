@@ -19,7 +19,7 @@ const MOCK_TOOLS = [
   ...Array.from({ length: 12 }, (_, index) => `opentv_tool_${index}`),
 ].map(name => ({ name }));
 
-async function startCustomMcpServer() {
+async function startCustomMcpServer(port = 0) {
   const seenAuthHeaders: Array<string | undefined> = [];
   let initializeCalls = 0;
   const server: Server = createHttpServer((req, res) => {
@@ -60,7 +60,7 @@ async function startCustomMcpServer() {
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
+    server.listen(port, '127.0.0.1', () => resolve());
   });
   const address = server.address();
   assert.ok(address && typeof address === 'object');
@@ -74,7 +74,7 @@ async function startCustomMcpServer() {
       server.closeAllConnections();
     });
   };
-  return { endpoint, close, get initializeCalls() { return initializeCalls; }, seenAuthHeaders };
+  return { endpoint, port: address.port, close, get initializeCalls() { return initializeCalls; }, seenAuthHeaders };
 }
 
 function applyIsolatedEnv(t: TestContext, env: NodeJS.ProcessEnv) {
@@ -501,4 +501,174 @@ test('Repair reconnects unmarked automatic, old standalone Hub, and startup-adop
     host: 'cursor', transport: 'http', endpoint: 'https://remote.example.invalid/mcp', installSkills: false, verify: false,
   });
   assert.equal(invalidExplicit.status, 400);
+});
+
+test('exact-match chosen endpoints restore Desktop Studio authorization while non-matching custom endpoints receive no credentials', async t => {
+  const fixture = await createHubFixture(t, { OPENTV_DESKTOP_APP: '1' });
+  const otherCustom = await startCustomMcpServer();
+  fixture.trackClose(() => otherCustom.close());
+
+  const startDesktopStudio = async () => {
+    const studio = await createServer({
+      configPath: fixture.configPath, projectsDir: fixture.projectsDir,
+      runtimeStatePath: fixture.runtimeStatePath, enableWatcher: false, writeRuntimeState: true,
+    });
+    const bound = await studio.listen(0, '127.0.0.1');
+    const runtime = JSON.parse(await readFile(fixture.runtimeStatePath, 'utf8')) as {
+      apiToken: string; mcpToken: string; mcpUrl: string;
+    };
+    return { studio, url: bound.url, ...runtime };
+  };
+
+  const studio1 = await startDesktopStudio();
+  let studio1Closed = false;
+  const closeStudio1 = async () => { if (!studio1Closed) { studio1Closed = true; await studio1.studio.close(); } };
+  fixture.trackClose(closeStudio1);
+
+  // Configure Cursor and WorkBuddy on studio1's exact address without session credentials,
+  // plus Claude on a separate custom endpoint.
+  const hostOptions = { home: fixture.opentvHome, projectsDir: fixture.projectsDir, env: fixture.env, installSkills: false };
+  const claudeConfig = path.join(fixture.root, '.claude', '.claude.json');
+  await mkdir(path.dirname(claudeConfig), { recursive: true });
+  await writeFile(claudeConfig, JSON.stringify({ mcpServers: {} }, null, 2));
+  await setupMcpHost({ ...hostOptions, host: 'cursor', transport: 'http', endpoint: studio1.mcpUrl });
+  await setupMcpHost({ ...hostOptions, host: 'workbuddy', transport: 'http', endpoint: studio1.mcpUrl });
+  await setupMcpHost({ ...hostOptions, host: 'claude', transport: 'http', endpoint: otherCustom.endpoint });
+
+  // Before Repair, Cursor lacks Studio's bearer on the exact-match address and must report outdated.
+  const before = await getMcpConfig(studio1.url, studio1.apiToken);
+  assert.equal(before.hostStatuses.cursor.status, 'outdated');
+  assert.match(before.hostStatuses.cursor.reason ?? '', /authorization/i);
+  assert.equal(before.hostStatuses.claude.status, 'connected');
+
+  // Repair on Cursor and Prepare Launcher on WorkBuddy authenticate against studio1 (no 401).
+  const cursorRepair = await postSetup(studio1.url, { host: 'cursor', transport: 'http', installSkills: false, verify: true }, studio1.apiToken);
+  assert.equal(cursorRepair.status, 200);
+  assert.equal(cursorRepair.payload.setup.endpoint, studio1.mcpUrl);
+  assert.equal(cursorRepair.payload.verification?.ok, true);
+
+  const workbuddyPrepare = await postSetup(studio1.url, { host: 'workbuddy', transport: 'http', installSkills: false, verify: true }, studio1.apiToken);
+  assert.equal(workbuddyPrepare.status, 200);
+  assert.equal(workbuddyPrepare.payload.setup.transport, 'http');
+  assert.equal(workbuddyPrepare.payload.setup.endpoint, studio1.mcpUrl);
+  assert.equal(workbuddyPrepare.payload.verification?.ok, true);
+
+  // Non-matching custom Claude verifies without Studio credentials.
+  const claudeRepair = await postSetup(studio1.url, { host: 'claude', transport: 'http', installSkills: false, verify: true }, studio1.apiToken);
+  assert.equal(claudeRepair.status, 200);
+  assert.equal(claudeRepair.payload.verification?.ok, true);
+  assert.ok(otherCustom.seenAuthHeaders.every(header => header === undefined));
+
+  const cursorDoc = JSON.parse(await readFile(fixture.cursorConfig, 'utf8'));
+  assert.equal(cursorDoc.mcpServers.opentv.url, studio1.mcpUrl);
+  assert.equal(cursorDoc.mcpServers.opentv.headers?.Authorization, `Bearer ${studio1.mcpToken}`);
+  const claudeDoc = JSON.parse(await readFile(claudeConfig, 'utf8'));
+  assert.equal(claudeDoc.mcpServers.opentv.headers, undefined);
+
+  // Hub status and copied snippets consistently reflect exact-match auth vs separate custom credentials.
+  const after1 = await getMcpConfig(studio1.url, studio1.apiToken);
+  assert.equal(after1.hostStatuses.cursor.status, 'connected');
+  assert.equal(after1.hostStatuses.claude.status, 'connected');
+  const workbuddy1 = after1.clients.find((c: { hostId: string }) => c.hostId === 'workbuddy');
+  const claude1 = after1.clients.find((c: { hostId: string }) => c.hostId === 'claude');
+  assert.equal(JSON.parse(workbuddy1.httpConfigText).mcpServers.opentv.headers?.Authorization, `Bearer ${studio1.mcpToken}`);
+  assert.ok(!claude1.httpConfigText.includes(studio1.mcpToken));
+
+  // When Desktop Studio restarts on a different port, exact match ends: Cursor's old bearer is outdated
+  // and WorkBuddy's copied snippet no longer receives Studio credentials.
+  await closeStudio1();
+  const studio2 = await startDesktopStudio();
+  fixture.trackClose(() => studio2.studio.close());
+  assert.notEqual(studio2.mcpUrl, studio1.mcpUrl);
+  const after2 = await getMcpConfig(studio2.url, studio2.apiToken);
+  assert.equal(after2.hostStatuses.cursor.status, 'outdated');
+  assert.equal(after2.hostStatuses.claude.status, 'connected');
+  const workbuddy2 = after2.clients.find((c: { hostId: string }) => c.hostId === 'workbuddy');
+  assert.deepEqual(JSON.parse(workbuddy2.httpConfigText).mcpServers.opentv, { type: 'http', url: studio1.mcpUrl });
+  assert.ok(!workbuddy2.httpConfigText.includes(studio2.mcpToken));
+});
+
+test('endpoint delimiters normalize consistently and failed verification stays visible in Hub status until fixed or reconfigured', async t => {
+  const fixture = await createHubFixture(t);
+  const customA = await startCustomMcpServer();
+  fixture.trackClose(() => customA.close());
+  const customB = await startCustomMcpServer();
+  fixture.trackClose(() => customB.close());
+
+  const studio = await createServer({
+    configPath: fixture.configPath, projectsDir: fixture.projectsDir,
+    runtimeStatePath: fixture.runtimeStatePath, enableWatcher: false, writeRuntimeState: false,
+  });
+  const bound = await studio.listen(0, '127.0.0.1');
+  fixture.trackClose(() => studio.close());
+
+  // Empty trailing delimiters (/mcp?, /mcp?#) normalize cleanly across saving, verifying, and previewing.
+  const cursorWithDelim = await postSetup(bound.url, {
+    host: 'cursor', transport: 'http', endpoint: `${customA.endpoint}?`, installSkills: false, verify: true,
+  });
+  assert.equal(cursorWithDelim.status, 200);
+  assert.equal(cursorWithDelim.payload.setup.endpoint, customA.endpoint);
+  assert.equal(cursorWithDelim.payload.verification?.ok, true);
+  assert.equal(cursorWithDelim.payload.verification?.target, customA.endpoint);
+
+  await setupMcpHost({
+    home: fixture.opentvHome, projectsDir: fixture.projectsDir, env: fixture.env,
+    host: 'workbuddy', transport: 'http', endpoint: `${customA.endpoint}?#`, installSkills: false,
+  });
+  const workbuddyVerify = await postSetup(bound.url, {
+    host: 'workbuddy', transport: 'http', installSkills: false, verify: true,
+  });
+  assert.equal(workbuddyVerify.status, 200);
+  assert.equal(workbuddyVerify.payload.setup.endpoint, customA.endpoint);
+  assert.equal(workbuddyVerify.payload.verification?.ok, true);
+
+  const savedNormalized = await fixture.readInstallState();
+  assert.equal(savedNormalized.hosts.cursor.endpoint, customA.endpoint);
+  assert.equal(savedNormalized.hosts.workbuddy.endpoint, customA.endpoint);
+  assert.equal(JSON.parse(await readFile(fixture.cursorConfig, 'utf8')).mcpServers.opentv.url, customA.endpoint);
+  const cfgOk = await getMcpConfig(bound.url);
+  assert.equal(cfgOk.hostStatuses.cursor.status, 'connected');
+  assert.equal(cfgOk.hostStatuses.workbuddy.status, 'handoff_ready');
+  assert.equal(cfgOk.clients.find((c: { hostId: string }) => c.hostId === 'workbuddy').httpEndpoint, customA.endpoint);
+
+  // Non-empty query or hash must still be rejected.
+  assert.equal((await postSetup(bound.url, { host: 'cursor', transport: 'http', endpoint: `${customA.endpoint}?token=x`, installSkills: false, verify: false })).status, 400);
+  assert.equal((await postSetup(bound.url, { host: 'cursor', transport: 'http', endpoint: `${customA.endpoint}#frag`, installSkills: false, verify: false })).status, 400);
+
+  // Stop customA: Repair/Prepare Launcher fail verification and Hub refresh retains outdated status instead of connected.
+  const customPort = customA.port;
+  await customA.close();
+  const cursorFail = await postSetup(bound.url, { host: 'cursor', transport: 'http', installSkills: false, verify: true });
+  assert.equal(cursorFail.payload.verification?.ok, false);
+  assert.equal(cursorFail.payload.verification?.code, 'MCP_HTTP_UNREACHABLE');
+  const workbuddyFail = await postSetup(bound.url, { host: 'workbuddy', transport: 'http', installSkills: false, verify: true });
+  assert.equal(workbuddyFail.payload.verification?.ok, false);
+
+  for (let refresh = 0; refresh < 2; refresh += 1) {
+    const cfgFailed = await getMcpConfig(bound.url);
+    assert.equal(cfgFailed.hostStatuses.cursor.status, 'outdated');
+    assert.ok(String(cfgFailed.hostStatuses.cursor.reason ?? '').includes(customA.endpoint));
+    assert.ok(cfgFailed.failedHosts.includes('cursor'));
+    assert.equal(cfgFailed.hostStatuses.workbuddy.status, 'outdated');
+    assert.ok(String(cfgFailed.hostStatuses.workbuddy.reason ?? '').includes(customA.endpoint));
+    assert.ok(cfgFailed.failedHosts.includes('workbuddy'));
+  }
+
+  // Restart custom server on the same port and Repair Cursor -> Hub clears failed status back to connected.
+  const restartedA = await startCustomMcpServer(customPort);
+  fixture.trackClose(() => restartedA.close());
+  const cursorRecovered = await postSetup(bound.url, { host: 'cursor', transport: 'http', installSkills: false, verify: true });
+  assert.equal(cursorRecovered.payload.verification?.ok, true);
+  const cfgAfterRecover = await getMcpConfig(bound.url);
+  assert.equal(cfgAfterRecover.hostStatuses.cursor.status, 'connected');
+  assert.ok(!cfgAfterRecover.failedHosts.includes('cursor'));
+
+  // Reconfiguring WorkBuddy to a different endpoint clears its stale failure on refresh.
+  await setupMcpHost({
+    home: fixture.opentvHome, projectsDir: fixture.projectsDir, env: fixture.env,
+    host: 'workbuddy', transport: 'http', endpoint: customB.endpoint, installSkills: false,
+  });
+  const cfgAfterReconfig = await getMcpConfig(bound.url);
+  assert.equal(cfgAfterReconfig.hostStatuses.workbuddy.status, 'handoff_ready');
+  assert.ok(!cfgAfterReconfig.failedHosts.includes('workbuddy'));
 });

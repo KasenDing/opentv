@@ -1,5 +1,5 @@
 import { BRAND, MAC_APP_NAME } from '../../shared/brand.ts';
-import { resolveSetupEndpoint } from './endpoint.ts';
+import { normalizeMcpEndpoint, resolveSetupEndpoint } from './endpoint.ts';
 import { authorization, isStudioEndpoint, sessionProfile, type McpSession } from './session.ts';
 import { clientEndpoints, type InspectMcpHostsResult, type McpHostStatusSummary } from './client-settings.ts';
 export type { InspectMcpHostsResult, McpHostConnectionStatus, McpHostStatusSummary } from './client-settings.ts';
@@ -292,7 +292,7 @@ export interface SetupMcpHostResult {
   serverName: string;
   launcherPath: string;
   endpoint: string;
-  chosenEndpoint?: true;
+  updatedAt?: string;
   configFile?: string;
   skillsDirectory?: string;
   installedSkills: string[];
@@ -755,7 +755,7 @@ async function setupMcpHostUnlocked(
     const previous = saved?.configFile === configFile ? saved : undefined;
     const owned = entry === undefined || (previous?.entryHash ? previous.entryHash === fingerprint(entry)
       : isOwnedEntry(entry, saved, launcherPath, endpoint, repoRoot));
-    const next = hostEntry(host, transportConfig, chosen ? undefined : options.session);
+    const next = hostEntry(host, transportConfig, options.session);
     const repair = internalOpts.repair && transportConfig.type === 'stdio' &&
       entryReferencesPath(entry, saved?.launcherPath ?? launcherPath);
     if (!owned && !force && !repair) {
@@ -787,10 +787,11 @@ async function setupMcpHostUnlocked(
       : `No dedicated config adapter for "${host}". Choose your client in Studio /mcp-hub or map agentRegistration.transport to its MCP settings. Verify opentv_list_projects in the client.`);
   }
 
+  const preserved = Boolean(options.launcherOnly && (isSupportedMcpHost(host) || saved));
   if (!dryRun) {
     const hosts = { ...state?.hosts };
     const prepared = new Set(state?.preparedHosts);
-    if (options.launcherOnly && (isSupportedMcpHost(host) || saved)) prepared.add(host);
+    if (preserved) prepared.add(host);
     else { hosts[host] = record; prepared.delete(host); }
     const auto = new Set(state?.autoConnectedHosts);
     if (internalOpts.auto) auto.add(host);
@@ -811,7 +812,7 @@ async function setupMcpHostUnlocked(
   }
   return {
     ok: true, host, adapter: isSupportedMcpHost(host) ? host : 'generic', transport: transportMode, dryRun,
-    serverName: MCP_SERVER_NAME, launcherPath, endpoint, ...(record.chosenEndpoint ? { chosenEndpoint: true as const } : {}), configFile, skillsDirectory,
+    serverName: MCP_SERVER_NAME, launcherPath, endpoint, updatedAt: preserved ? saved?.updatedAt : record.updatedAt, configFile, skillsDirectory,
     installedSkills: plan.map(p => p.skillName), registrationMode: configFile ? 'managed-file' : 'agent-handoff',
     transportConfig, notes,
     ...(!configFile ? { agentRegistration: { serverName: MCP_SERVER_NAME, transport: transportConfig, skillsDirectory } } : {}),
@@ -1019,9 +1020,11 @@ export async function inspectMcpHostStatuses(options: {
       }
     } else if (entry.transport === 'http') {
       const normalizedUrl = (entry.url ?? '').replace(/\/+$/, '');
-      const chosenUrl = saved?.transport === 'http' && saved.chosenEndpoint ? saved.endpoint?.trim().replace(/\/+$/, '') : undefined;
+      const chosenUrl = saved?.transport === 'http' && saved.chosenEndpoint ? normalizeMcpEndpoint(saved.endpoint) : undefined;
       if (chosenUrl) {
-        if (fingerprint(entry.raw) !== fingerprint(hostEntry(host, { type: 'http', url: chosenUrl }))) reasons.push('Configured HTTP endpoint differs from the saved address.');
+        if (fingerprint(entry.raw) !== fingerprint(hostEntry(host, { type: 'http', url: chosenUrl }, session))) {
+          reasons.push(session && chosenUrl === session.endpoint ? 'HTTP session authorization or address is stale.' : 'Configured HTTP endpoint differs from the saved address.');
+        }
       } else if (session) {
         const expected = hostEntry(host, { type: 'http', url: session.endpoint }, session);
         if (fingerprint(entry.raw) !== fingerprint(expected)) reasons.push('HTTP session authorization or address is stale.');

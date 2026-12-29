@@ -6,7 +6,7 @@ import { BRAND } from '../shared/brand.ts';
 import { withTraceSampling } from './providers/amr-request.ts';
 import { runServer } from './run-server.ts';
 import { sessionProfile } from './mcp/session.ts';
-import { parseOptionalLoopbackMcpEndpoint, validateLoopbackMcpEndpoint, verifyHttpMcpEndpoint } from './mcp/endpoint.ts';
+import { createVerificationFailureTracker, parseOptionalLoopbackMcpEndpoint, validateLoopbackMcpEndpoint, verifyHttpMcpEndpoint } from './mcp/endpoint.ts';
 import { apiSession, listenerOrigin, matchesToken, mcpSession, sessionToken } from './local-auth.ts';
 import { GenerationTrace } from './generation-tracking.ts';
 import { waitForProxyOrAbort } from '../shared/desktop-startup.ts';
@@ -384,6 +384,7 @@ export async function createServer(
   let startupMcpReady: Promise<void> = Promise.resolve();
   let failedMcpHosts: string[] = [];
   let newMcpHosts: string[] = [];
+  const verificationFailures = createVerificationFailureTracker();
   const agentRuntime = new AgentRuntime({
     autoDetect,
     projectStore: store,
@@ -3209,6 +3210,7 @@ export async function createServer(
       ...mcpHostOptions(),
       endpoint: `${origin.replace(/\/+$/, '')}/mcp`,
     });
+    const failedVerifiedHosts = verificationFailures.apply(statusReport);
     const baseConfig = getClientConfigs(origin, REPO_ROOT, resources, session(), statusReport);
     return c.json({
       ...baseConfig,
@@ -3220,7 +3222,7 @@ export async function createServer(
       autoConnectedHosts: statusReport.autoConnectedHosts,
       dismissedHosts: statusReport.dismissedHosts,
       hostStatuses: statusReport.hosts,
-      failedHosts: failedMcpHosts,
+      failedHosts: [...new Set([...failedMcpHosts, ...failedVerifiedHosts])],
       newHosts: newMcpHosts.splice(0),
       clients: baseConfig.clients.map((client) => ({
         ...client,
@@ -3274,6 +3276,7 @@ export async function createServer(
             },
           }),
     ]), checks => checks.every(check => !check || check.ok));
+    if (httpCheck?.ok) verificationFailures.clearEndpoint(endpoint);
     const ok = (httpCheck ? httpCheck.ok : true) && (stdioCheck ? stdioCheck.ok : true);
     return c.json({ ok, endpoint, http: httpCheck, stdio: stdioCheck, checkedAt: new Date().toISOString() });
   });
@@ -3302,11 +3305,14 @@ export async function createServer(
       });
       const verification = body.verify !== false && !result.dryRun
         ? result.transport === 'http'
-          ? await verifyHttpMcpEndpoint(result.endpoint, result.chosenEndpoint ? undefined : session())
+          ? await verifyHttpMcpEndpoint(result.endpoint, session())
           : await probeStdio(result.transportConfig as any)
         : null;
-      if (!result.dryRun && !body.launcherOnly && verification?.ok !== false) {
-        failedMcpHosts = failedMcpHosts.filter(host => host !== result.host);
+      if (!result.dryRun) {
+        verificationFailures.record(result, verification);
+        if (!body.launcherOnly && verification?.ok !== false) {
+          failedMcpHosts = failedMcpHosts.filter(host => host !== result.host);
+        }
       }
       return { setup: result, verification };
     };
@@ -3331,6 +3337,7 @@ export async function createServer(
       force: body.force ?? false,
     });
     failedMcpHosts = failedMcpHosts.filter(host => host !== uninstall.host);
+    verificationFailures.clear(uninstall.host);
     newMcpHosts = newMcpHosts.filter(host => host !== uninstall.host);
     return c.json({ ok: true, uninstall });
   });
@@ -3342,6 +3349,7 @@ export async function createServer(
     await startupMcpReady;
     const result = await cleanupLocalIntegrations();
     failedMcpHosts = result.failedHosts;
+    verificationFailures.clearAll();
     newMcpHosts = [];
     return c.json(result);
   });

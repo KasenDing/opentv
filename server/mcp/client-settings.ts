@@ -64,9 +64,8 @@ export function clientHttpSettings(
   overrides: Record<string, string> = {},
 ) {
   const entry = (host: string) => {
-    const custom = overrides[host];
-    const url = custom ?? endpoint;
-    const headers = custom ? {} : authorization(url, session);
+    const url = overrides[host] ?? endpoint;
+    const headers = authorization(url, session);
     return { url, ...(headers.Authorization ? { headers } : {}) };
   };
   const command = (host: string) => {
