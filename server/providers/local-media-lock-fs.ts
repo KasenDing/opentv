@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assertActiveLibrary } from '../projects/library-scope.ts';
-import { copyFile, lstat, mkdtemp, open, readdir, rename, rm, rmdir, unlink, writeFile } from '../projects/project-files.ts';
+import { copyFile, lstat, mkdtemp, open, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from '../projects/project-files.ts';
 
 export const OWNER_KIND = 'opentv-media-lock';
 export const OWNER_TABLE = 'opentv_media_lock';
@@ -16,8 +16,7 @@ const SQLITE_BUSY = 5;
 const SQLITE_READONLY = 8;
 const SQLITE_READONLY_RECOVERY = 776;
 const SQLITE_POSIX_MAX_PATH = 500;
-const POSIX_SAFE_PATH_BYTES = 4090;
-const SHORT_LOCKDIR_THRESHOLD = 3950;
+const POSIX_PATH_MAX_BYTES = process.platform === 'darwin' ? 1023 : 4095;
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
 const SQLITE_JOURNAL_MAGIC = Buffer.from('d9d505f920a163d7', 'hex');
 const ZERO_JOURNAL_MAGIC = Buffer.alloc(8);
@@ -57,47 +56,66 @@ export function exceedsSqlitePathLimit(filePath: string): boolean {
 }
 
 export function exceedsPosixPathBudget(filePath: string): boolean {
-  return process.platform !== 'win32' && Buffer.byteLength(filePath, 'utf8') >= POSIX_SAFE_PATH_BYTES;
+  return process.platform !== 'win32' && Buffer.byteLength(filePath, 'utf8') > POSIX_PATH_MAX_BYTES;
 }
 
-async function isWritableDirectory(dir: string): Promise<boolean> {
-  const info = await existingStat(dir);
-  if (!info?.isDirectory()) return false;
-  try {
-    await access(dir, constants.W_OK | constants.X_OK);
-    return true;
-  } catch {
-    // fail-open: inaccessible directory cannot host shared temp locks.
-    return false;
-  }
+export function ownerFileName(lockDir: string): 'owner.json' | 'o' {
+  if (exceedsPosixPathBudget(path.join(lockDir, 'owner.json'))) return 'o';
+  return 'owner.json';
 }
 
-// Resolve a usable temporary root for inode and external SQLite locks. When
-// TMPDIR is missing or points to a regular file, fall back to /tmp on POSIX so
-// cross-process coordination stays intact instead of failing with ENOENT/ENOTDIR.
-export async function resolveTempLockRoot(preferSharedSystemTmp = false): Promise<{ root?: string; error?: unknown }> {
-  const configured = tmpdir();
-  if (preferSharedSystemTmp && process.platform !== 'win32' && (await isWritableDirectory('/tmp'))) {
-    return { root: '/tmp' };
-  }
+export function ownerTmpName(lockDir: string, pid: number, token: string): string {
+  const full = `owner.${pid}.${token}.tmp`;
+  if (!exceedsPosixPathBudget(path.join(lockDir, full))) return full;
+  const short = `.o${token.slice(0, 6)}`;
+  if (!exceedsPosixPathBudget(path.join(lockDir, short))) return short;
+  return '.t';
+}
 
-  let configuredError: unknown;
+async function resolveWritableDirectory(dir: string): Promise<{ dir?: string; error?: unknown }> {
   try {
-    const info = await lstat(configured);
+    const resolved = await realpath(dir);
+    const info = await stat(resolved);
     if (!info.isDirectory()) {
-      configuredError = Object.assign(new Error(`Temporary path is not a directory: ${configured}`), { code: 'ENOTDIR' });
-    } else {
-      await access(configured, constants.W_OK | constants.X_OK);
-      if (process.platform === 'win32' || Buffer.byteLength(configured, 'utf8') < 380) {
-        return { root: configured };
-      }
+      return { error: Object.assign(new Error(`Temporary path is not a directory: ${dir}`), { code: 'ENOTDIR' }) };
     }
+    await access(resolved, constants.W_OK | constants.X_OK);
+    return { dir: resolved };
   } catch (error) {
-    configuredError = error;
+    return { error };
+  }
+}
+
+// Resolve a usable temporary root for inode and external SQLite locks. Follow
+// symlinks (such as macOS /tmp -> /private/tmp or a symlinked TMPDIR) and verify
+// the resolved target is a writable directory; fall back to /tmp on POSIX when
+// TMPDIR is missing, points to a non-directory, or exceeds SQLite's path budget.
+export async function resolveTempLockRoot(
+  preferSharedSystemTmp = false,
+  systemTmpDir = '/tmp',
+): Promise<{ root?: string; error?: unknown }> {
+  if (preferSharedSystemTmp && process.platform !== 'win32') {
+    const systemTmp = await resolveWritableDirectory(systemTmpDir);
+    if (systemTmp.dir && Buffer.byteLength(systemTmp.dir, 'utf8') < 380) {
+      return { root: systemTmp.dir };
+    }
   }
 
-  if (process.platform !== 'win32' && (await isWritableDirectory('/tmp'))) {
-    return { root: '/tmp' };
+  const configured = tmpdir();
+  const configuredRes = await resolveWritableDirectory(configured);
+  let configuredError = configuredRes.error;
+  if (configuredRes.dir) {
+    if (process.platform === 'win32' || Buffer.byteLength(configuredRes.dir, 'utf8') < 380) {
+      return { root: configuredRes.dir };
+    }
+    configuredError = Object.assign(new Error(`Temporary path is too long: ${configuredRes.dir}`), { code: 'ENAMETOOLONG' });
+  }
+
+  if (process.platform !== 'win32') {
+    const systemTmp = await resolveWritableDirectory(systemTmpDir);
+    if (systemTmp.dir && Buffer.byteLength(systemTmp.dir, 'utf8') < 380) {
+      return { root: systemTmp.dir };
+    }
   }
   return { root: undefined, error: configuredError };
 }
@@ -240,6 +258,7 @@ export async function unlinkIfPresent(file: string) {
 export async function unlinkInDir(dir: string, name: string) {
   if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) return;
   const target = assertContainedPath(dir, path.join(dir, name));
+  if (exceedsPosixPathBudget(target)) return;
   await unlinkIfPresent(target);
 }
 
@@ -490,16 +509,15 @@ export function tryExclusiveSqliteNoCreate(file: string): { ok: true; db: Databa
   }
 }
 
-function ownerTmpName(lockDir: string, pid: number, token: string): string {
-  if (process.platform !== 'win32' && Buffer.byteLength(lockDir, 'utf8') >= SHORT_LOCKDIR_THRESHOLD) {
-    return `.o${token.slice(0, 6)}`;
-  }
-  return `owner.${pid}.${token}.tmp`;
-}
-
-export async function writeOwnerFileDirect(lockDir: string, token: string, accessPolicy: LockAccessPolicy, holder?: string) {
+export async function writeOwnerFileDirect(
+  lockDir: string,
+  token: string,
+  accessPolicy: LockAccessPolicy,
+  holder?: string,
+  fileName: 'owner.json' | 'o' = ownerFileName(lockDir),
+) {
   if (!isValidUuid(token)) throw new Error('Invalid lock token.');
-  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, 'owner.json'));
+  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, fileName));
   const payload = JSON.stringify(
     holder
       ? { kind: OWNER_KIND, version: 1, pid: process.pid, token, holder }
@@ -511,9 +529,10 @@ export async function writeOwnerFileDirect(lockDir: string, token: string, acces
 
 export async function writeOwnerFile(lockDir: string, token: string, accessPolicy: LockAccessPolicy, holder?: string) {
   if (!isValidUuid(token)) throw new Error('Invalid lock token.');
+  const fileName = ownerFileName(lockDir);
   const tmpName = ownerTmpName(lockDir, process.pid, token);
   const tmpPath = assertContainedPath(lockDir, path.join(lockDir, tmpName));
-  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, 'owner.json'));
+  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, fileName));
   const payload = JSON.stringify(
     holder
       ? { kind: OWNER_KIND, version: 1, pid: process.pid, token, holder }
@@ -577,7 +596,7 @@ export async function unlinkVerifiedOwnerTmp(lockDir: string, pid: number, token
     }
   }
 
-  for (const shortName of [`.o${token.slice(0, 6)}`, `o.${token.slice(0, 8)}.t`]) {
+  for (const shortName of [`.o${token.slice(0, 6)}`, `o.${token.slice(0, 8)}.t`, '.t']) {
     const shortPath = assertContainedPath(lockDir, path.join(lockDir, shortName));
     if (exceedsPosixPathBudget(shortPath)) continue;
     const shortInfo = await existingStat(shortPath);
@@ -616,7 +635,8 @@ export async function hasUnexpectedEntries(lockDir: string, allowed: ReadonlySet
 
 export async function unlinkOwnOwnerFile(lockDir: string, token: string) {
   if (!isValidUuid(token)) return;
-  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, 'owner.json'));
+  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, ownerFileName(lockDir)));
+  if (exceedsPosixPathBudget(ownerPath)) return;
   const current = await readOwnerFile(ownerPath);
   if (typeof current === 'object' && 'token' in current && current.token === token) {
     await unlinkIfPresent(ownerPath);

@@ -18,6 +18,7 @@ import {
   busyError,
   canRemoveLockDir,
   closeDb,
+  exceedsPosixPathBudget,
   exceedsSqlitePathLimit,
   existingStat,
   foreignLockError,
@@ -34,6 +35,7 @@ import {
   isValidExternalHolderPath,
   OWNER_KIND,
   OWNER_TABLE,
+  ownerFileName,
   parseEncodedPid,
   readOpenTvHolderRow,
   readOwnerFile,
@@ -146,6 +148,9 @@ async function tryCreateNewDirLock(
   lockDir: string,
   accessPolicy: LockAccessPolicy,
 ): Promise<{ status: 'acquired'; lock: HeldLock } | { status: 'exists' | 'busy' | 'retry' }> {
+  if (exceedsPosixPathBudget(lockDir)) {
+    throw Object.assign(new Error(`Lock path exceeds platform path limit: ${lockDir}`), { code: 'ENAMETOOLONG' });
+  }
   const token = randomUUID();
   const stageDir = path.join(path.dirname(lockDir), shortStageName(token));
   await mkdir(stageDir, { mode: 0o700 });
@@ -409,9 +414,10 @@ async function inspectExistingDirLock(lockDir: string, accessPolicy: LockAccessP
   const substantiveEntries = entries.filter(entry => !isIncidentalMetadataEntry(entry));
   if (substantiveEntries.length === 0) return { status: 'busy' };
 
-  // Check holder.db liveness and ownership BEFORE owner.json so a corrupted or
+  // Check holder.db liveness and ownership BEFORE owner marker so a corrupted or
   // replaced owner.json can never make an active holder look unrelated.
-  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, 'owner.json'));
+  const ownerName = ownerFileName(lockDir);
+  const ownerPath = assertContainedPath(lockDir, path.join(lockDir, ownerName));
   if (substantiveEntries.includes('holder.db')) {
     const holderPath = assertContainedPath(lockDir, path.join(lockDir, 'holder.db'));
     const holderStatus = await inspectHolderReadOnly(holderPath);
@@ -427,8 +433,8 @@ async function inspectExistingDirLock(lockDir: string, accessPolicy: LockAccessP
     return { status: 'foreign' };
   }
 
-  // Long-path external SQLite holder linked from owner.json (verified by dev/ino).
-  if (substantiveEntries.includes('owner.json')) {
+  // Long-path external SQLite holder linked from owner marker (verified by dev/ino).
+  if (substantiveEntries.includes(ownerName)) {
     const owner = await readOwnerFile(ownerPath);
     if (typeof owner === 'object' && 'blocked' in owner) return { status: 'blocked', error: owner.blocked };
     const parentDirStat = await existingStat(path.dirname(lockDir));

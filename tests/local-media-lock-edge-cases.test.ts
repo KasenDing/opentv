@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import fs, { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
+import fs, { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { ownerFileName, resolveTempLockRoot } from '../server/providers/local-media-lock-fs.ts';
 import { withMediaSaveLocks } from '../server/providers/local-media-locks.ts';
 import { LocalMediaSaveError, saveLocalMedia } from '../server/providers/local-media-save.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
@@ -477,15 +478,18 @@ test('in-process competing wait on withMediaSaveLocks times out after 15s with E
   await holder;
 });
 
-test('long destination paths (463..4060 chars) leave no lock on fresh saves or interrupted retries on POSIX', async t => {
+test('long destination paths (463..4072 chars) leave no lock on fresh saves, other filenames, or interrupted retries on POSIX', async t => {
   if (process.platform === 'win32') {
     t.skip('POSIX long paths are tested on Linux/macOS');
     return;
   }
   const base = await realpath(await mkdtemp(join(tmpdir(), 'media long-path-')));
   t.after(() => rm(base, { recursive: true, force: true }));
+  const sysTmp = await realpath('/tmp');
 
-  const lengths = process.platform === 'linux' ? [463, 465, 467, 519, 919, 3019, 4050, 4060] : [463, 465, 467, 519];
+  const lengths = process.platform === 'linux'
+    ? [463, 465, 467, 519, 919, 3019, 4050, 4060, 4066, 4070, 4072]
+    : [463, 465, 467, 519];
   for (const targetLen of lengths) {
     let cur = base;
     let step = 0;
@@ -501,8 +505,11 @@ test('long destination paths (463..4060 chars) leave no lock on fresh saves or i
     assert.equal(cur.length, targetLen);
     const lockDir = join(cur, '.opentv-media.lock');
     const shot = join(cur, 'shot.png');
+    const other = join(cur, 'other.png');
+    const retryTarget = targetLen >= 4069 ? join(cur, 'next.png') : shot;
     const bytes1 = makeValidPng(targetLen % 250);
     const bytes2 = makeValidPng((targetLen + 1) % 250);
+    const bytes3 = makeValidPng((targetLen + 2) % 250);
 
     // 1. Fresh save succeeds and leaves NO active lock directory behind.
     await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes1, mimeType: 'image/png' }] }, shot);
@@ -510,25 +517,30 @@ test('long destination paths (463..4060 chars) leave no lock on fresh saves or i
     assert.equal(existsSync(lockDir), false, `fresh save at ${targetLen} chars left ${lockDir} behind`);
     assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock') || name.startsWith('.otv-')), false);
 
-    // 2. Retry after interrupted save (abandoned external holder + owner.json) succeeds and leaves NO lock behind.
+    // 2. Subsequent save under a different filename also succeeds and leaves NO lock behind.
+    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes3, mimeType: 'image/png' }] }, other);
+    assert.deepEqual(await readFile(other), bytes3);
+    assert.equal(existsSync(lockDir), false, `second filename save at ${targetLen} chars left ${lockDir} behind`);
+
+    // 3. Retry after interrupted save (abandoned external holder + owner marker) succeeds and leaves NO lock behind.
     await mkdir(lockDir);
     const dirStat = await lstat(cur);
-    const holderDir = join('/tmp', `.opentv-media-h-${dirStat.dev}-${dirStat.ino}.lock`);
+    const holderDir = join(sysTmp, `.opentv-media-h-${dirStat.dev}-${dirStat.ino}.lock`);
     t.after(() => rm(holderDir, { recursive: true, force: true }));
     await mkdir(holderDir, { recursive: true });
     const holderPath = join(holderDir, 'holder.db');
     const abandonedToken = '11111111-1111-1111-1111-111111111111';
     createOpenTvDb(holderPath, abandonedToken, 999_999_999);
     await writeFile(
-      join(lockDir, 'owner.json'),
+      join(lockDir, ownerFileName(lockDir)),
       JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: abandonedToken, holder: holderPath }),
     );
-    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes2, mimeType: 'image/png' }] }, shot);
-    assert.deepEqual(await readFile(shot), bytes2);
+    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes2, mimeType: 'image/png' }] }, retryTarget);
+    assert.deepEqual(await readFile(retryTarget), bytes2);
     assert.equal(existsSync(lockDir), false, `interrupted retry at ${targetLen} chars left ${lockDir} behind`);
     assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock') || name.startsWith('.otv-')), false);
 
-    // 3. Also test diverged token & missing external holder at 519 chars.
+    // 4. Also test diverged token & missing external holder at 519 chars.
     if (targetLen === 519) {
       await mkdir(lockDir);
       await mkdir(holderDir, { recursive: true });
@@ -542,7 +554,7 @@ test('long destination paths (463..4060 chars) leave no lock on fresh saves or i
 
       await mkdir(lockDir);
       const lockStat2 = await lstat(lockDir);
-      const missingHolder = join('/tmp', `.opentv-media-h-${lockStat2.dev}-${lockStat2.ino}.lock`, 'holder.db');
+      const missingHolder = join(sysTmp, `.opentv-media-h-${lockStat2.dev}-${lockStat2.ino}.lock`, 'holder.db');
       await writeFile(
         join(lockDir, 'owner.json'),
         JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: '33333333-3333-3333-3333-333333333333', holder: missingHolder }),
@@ -552,6 +564,28 @@ test('long destination paths (463..4060 chars) leave no lock on fresh saves or i
       await mkdir(lockDir);
       await rmdir(lockDir);
     }
+  }
+
+  // Beyond PATH_MAX for lockDir markers (4074 bytes on Linux): fails cleanly without leaving any lock or stage dir behind.
+  if (process.platform === 'linux') {
+    let cur = base;
+    let step = 0;
+    while (cur.length < 4074) {
+      const remaining = 4074 - cur.length - 1;
+      const prefix = step === 0 ? 'L4074_' : 'd';
+      const segLen = Math.min(100, remaining);
+      const seg = segLen <= prefix.length ? 'a'.repeat(Math.max(1, segLen)) : prefix + 'x'.repeat(segLen - prefix.length);
+      cur = join(cur, seg);
+      await mkdir(cur, { recursive: true });
+      step++;
+    }
+    assert.equal(cur.length, 4074);
+    await assert.rejects(
+      saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: makeValidPng(499), mimeType: 'image/png' }] }, join(cur, 'a.png')),
+      { code: 'ENAMETOOLONG' },
+    );
+    assert.equal(existsSync(join(cur, '.opentv-media.lock')), false);
+    assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock') || name.startsWith('.otv-')), false);
   }
 });
 
@@ -789,4 +823,95 @@ test('missing or regular-file TMPDIR still saves cleanly and foreign lock errors
   assert.ok(err instanceof LocalMediaSaveError);
   assert.match(err.message, /\.opentv-media\.lock/);
   assert.match(err.message, /Move or rename/i);
+});
+
+test('symlinked TMPDIR and symlinked system /tmp resolve cleanly for hard-linked saves while rejecting file and dangling symlinks', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'media sym-tmp-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const realTmp = join(base, 'real-tmp');
+  const linkTmp = join(base, 'link-tmp');
+  const dirA = join(base, 'dir-a');
+  const dirB = join(base, 'dir-b');
+  await Promise.all([mkdir(realTmp), mkdir(dirA), mkdir(dirB)]);
+  await symlink(realTmp, linkTmp, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // Hard-linked file across two directories forces resolveTempLockRoot to resolve the symlinked TMPDIR.
+  const fileA = join(dirA, 'shared.png');
+  const fileB = join(dirB, 'shared.png');
+  const initial = makeValidPng(430);
+  const updated = makeValidPng(431);
+  await writeFile(fileA, initial);
+  await link(fileA, fileB);
+  const inFile = join(base, 'updated.png');
+  await writeFile(inFile, updated);
+
+  const hardLinkRunner = `
+    import { readFile } from 'node:fs/promises';
+    import { resolveTempLockRoot } from './server/providers/local-media-lock-fs.ts';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+    const [target, inputFile, expectedRoot, sysTmp] = process.argv.slice(1);
+    const resolved = await resolveTempLockRoot(false, sysTmp);
+    if (resolved.root !== expectedRoot) {
+      throw new Error('unexpected temp root: ' + JSON.stringify(resolved) + ' expected ' + expectedRoot);
+    }
+    if (process.platform !== 'win32') {
+      const shared = await resolveTempLockRoot(true, sysTmp);
+      if (shared.root !== expectedRoot) {
+        throw new Error('unexpected shared system tmp root: ' + JSON.stringify(shared) + ' expected ' + expectedRoot);
+      }
+    }
+    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: await readFile(inputFile), mimeType: 'image/png' }] }, target);
+  `;
+
+  await execFileAsync(
+    process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '-e', hardLinkRunner, fileA, inFile, realTmp, linkTmp],
+    { env: childEnv(linkTmp) },
+  );
+  assert.deepEqual(await readFile(fileA), updated);
+  assert.deepEqual(await readFile(fileB), updated);
+  assert.equal((await readdir(realTmp)).some(name => name.startsWith('.opentv-media')), false);
+  assert.equal(existsSync(join(dirA, '.opentv-media.lock')), false);
+
+  // Verify symlink pointing to a regular file and a dangling symlink are rejected (never treated as dirs).
+  if (process.platform !== 'win32') {
+    const targetFile = join(base, 'regular-file');
+    await writeFile(targetFile, 'not a dir');
+    const fileSym = join(base, 'file-sym');
+    const danglingSym = join(base, 'dangling-sym');
+    await symlink(targetFile, fileSym);
+    await symlink(join(base, 'nonexistent'), danglingSym);
+
+    const probeRunner = `
+      import { resolveTempLockRoot } from './server/providers/local-media-lock-fs.ts';
+      const [sysTmp] = process.argv.slice(1);
+      const res = await resolveTempLockRoot(false, sysTmp);
+      process.stdout.write(JSON.stringify({ root: res.root ?? null, code: res.error?.code ?? null }));
+    `;
+    const fileSymOut = await execFileAsync(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', probeRunner, fileSym],
+      { env: childEnv(fileSym) },
+    );
+    assert.deepEqual(JSON.parse(fileSymOut.stdout), { root: null, code: 'ENOTDIR' });
+
+    const danglingOut = await execFileAsync(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', probeRunner, danglingSym],
+      { env: childEnv(danglingSym) },
+    );
+    assert.deepEqual(JSON.parse(danglingOut.stdout), { root: null, code: 'ENOENT' });
+
+    // And when real /tmp is available, a save with fileSym or danglingSym TMPDIR falls back cleanly to /tmp.
+    const fallbackOut = await execFileAsync(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', probeRunner, '/tmp'],
+      { env: childEnv(fileSym) },
+    );
+    assert.equal(JSON.parse(fallbackOut.stdout).root, await realpath('/tmp'));
+  } else {
+    const resolved = await resolveTempLockRoot(false);
+    assert.ok(resolved.root);
+  }
 });

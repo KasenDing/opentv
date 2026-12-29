@@ -11,6 +11,7 @@ import {
   busyError,
   canRemoveLockDir,
   closeDb,
+  exceedsPosixPathBudget,
   existingStat,
   externalHolderDirName,
   hasUnexpectedEntries,
@@ -21,6 +22,8 @@ import {
   isProcessDead,
   isSqliteBusy,
   OWNER_TABLE,
+  ownerFileName,
+  ownerTmpName,
   readOpenTvHolderRow,
   readOwnerFile,
   resolveTempLockRoot,
@@ -38,8 +41,11 @@ import {
 } from './local-media-lock-fs.ts';
 
 const HOLDER_ALLOWED_ENTRIES = new Set(['holder.db']);
-const OWNER_ALLOWED_ENTRIES = new Set(['owner.json']);
 const EMPTY_ALLOWED_ENTRIES = new Set<string>();
+
+function ownerAllowedEntries(lockDir: string): ReadonlySet<string> {
+  return new Set([ownerFileName(lockDir)]);
+}
 
 export type ExternalHeldLock = { release: () => Promise<void> };
 export type ExternalSlotOutcome =
@@ -55,6 +61,8 @@ export function isRenameCollision(error: unknown): boolean {
 export async function cleanupStageDir(stageDir: string, db?: DatabaseSync) {
   if (db) closeDb(db);
   await bestEffort(() => unlinkInDir(stageDir, 'owner.json'));
+  await bestEffort(() => unlinkInDir(stageDir, 'o'));
+  await bestEffort(() => unlinkInDir(stageDir, '.t'));
   await bestEffort(() => unlinkInDir(stageDir, 'holder.db'));
   await bestEffort(() => rmdirIfEmpty(stageDir));
 }
@@ -117,9 +125,9 @@ async function releaseExternalDirLock(
     await unlinkVerifiedOwnerTmp(lockDir, process.pid, token);
     const lockStillMatches = sameFile(lockDirStat, await existingStat(lockDir));
     if (lockStillMatches) {
-      const otherEntries = await hasUnexpectedEntries(lockDir, OWNER_ALLOWED_ENTRIES);
+      const otherEntries = await hasUnexpectedEntries(lockDir, ownerAllowedEntries(lockDir));
       if (otherEntries || !(await canRemoveLockDir(lockDir))) {
-        // Keep owner.json pointing at unlocked holder.db when .DS_Store or
+        // Keep owner marker pointing at unlocked holder.db when .DS_Store or
         // permissions prevent rmdir(lockDir) so later saves do not wedge.
         return;
       }
@@ -258,6 +266,14 @@ export async function tryCreateExternalDirLock(
   accessPolicy: LockAccessPolicy,
   createCommittedHolderDb: (holderPath: string, token: string) => DatabaseSync,
 ): Promise<{ status: 'acquired'; lock: ExternalHeldLock } | { status: 'exists' | 'busy' | 'retry' }> {
+  const ownerName = ownerFileName(lockDir);
+  const publishedOwnerPath = assertContainedPath(lockDir, path.join(lockDir, ownerName));
+  const publishedTmpPath = assertContainedPath(lockDir, path.join(lockDir, ownerTmpName(lockDir, process.pid, token)));
+  if (exceedsPosixPathBudget(publishedOwnerPath) || exceedsPosixPathBudget(publishedTmpPath)) {
+    await cleanupStageDir(stageDir);
+    throw Object.assign(new Error(`Lock path exceeds platform path limit: ${publishedOwnerPath}`), { code: 'ENAMETOOLONG' });
+  }
+
   const stageStat = await lstat(stageDir);
   const parentDirStat = await lstat(path.dirname(lockDir));
   const acquired = await acquireShortExternalHolder(parentDirStat, token, accessPolicy, createCommittedHolderDb);
@@ -269,7 +285,7 @@ export async function tryCreateExternalDirLock(
   let db: DatabaseSync | undefined = acquired.db;
   let published = false;
   try {
-    await writeOwnerFileDirect(stageDir, token, accessPolicy, holderPath);
+    await writeOwnerFileDirect(stageDir, token, accessPolicy, holderPath, ownerName);
     await applyLockAccess(stageDir, accessPolicy, true);
     try {
       await rename(stageDir, lockDir);
@@ -314,13 +330,16 @@ export async function inspectExternalDirLock(
   if (status === 'foreign-journal') return { status: 'foreign' };
   if (status === 'foreign' || status === 'opentv-uncommitted') return { status: 'blocked', error: busyError() };
 
+  const ownerName = ownerFileName(lockDir);
+  const allowedEntries = ownerAllowedEntries(lockDir);
+
   if (status === 'missing') {
     if (!isProcessDead(owner.pid)) return { status: 'busy' };
-    if (await hasUnexpectedEntries(lockDir, OWNER_ALLOWED_ENTRIES)) return { status: 'busy' };
+    if (await hasUnexpectedEntries(lockDir, allowedEntries)) return { status: 'busy' };
 
     // Serialize missing-holder recovery across all writers (even across different
     // TMPDIRs) by acquiring the destination directory's canonical external SQLite
-    // holder FIRST, re-verifying lockDir & owner.json, and adopting in place so a
+    // holder FIRST, re-verifying lockDir & owner marker, and adopting in place so a
     // stalled cleaner can never unlink or rmdir a live replacement lock.
     const parentDirStat = await lstat(path.dirname(lockDir));
     const newToken = randomUUID();
@@ -330,8 +349,8 @@ export async function inspectExternalDirLock(
     const { holderDir: nextHolderDir, holderPath: nextHolderPath, db, holderStat } = acquired;
     try {
       const currentLockStat = await existingStat(lockDir);
-      const currentOwner = await readOwnerFile(assertContainedPath(lockDir, path.join(lockDir, 'owner.json')));
-      const unexpected = await hasUnexpectedEntries(lockDir, OWNER_ALLOWED_ENTRIES);
+      const currentOwner = await readOwnerFile(assertContainedPath(lockDir, path.join(lockDir, ownerName)));
+      const unexpected = await hasUnexpectedEntries(lockDir, allowedEntries);
       if (
         !sameFile(lockDirStat, currentLockStat) ||
         unexpected ||
