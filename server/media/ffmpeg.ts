@@ -1037,7 +1037,7 @@ export async function alignSequentialAudioTracks(
     }
     const nextClip = clipStartTimes[voiceoverIdx];
     const pack = clipIdx === undefined && track.packBeforeNextClip
-      && nextClip !== undefined && nextVoiceoverSec + step <= nextClip + 1e-6;
+      && nextClip !== undefined && nextVoiceoverSec < nextClip;
     const slotStart = pack ? nextVoiceoverSec : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
     const startSec = Math.max(nextVoiceoverSec, slotStart);
     nextVoiceoverSec = startSec + step;

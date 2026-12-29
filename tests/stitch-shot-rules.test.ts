@@ -680,6 +680,38 @@ test('leading standalone narration preserves bound dialogue and trailing overflo
 
 test('deferred overflow uses available time after bound dialogue so trailing narration stays audible', async t => {
   const { server, canvas, project, media } = await fixture(t, true);
+
+  // Three 1 s clips: X starts at 1.5 s even when it extends past the 2 s cut, keeping Y audible at 2.6 s / 2.49 s.
+  for (const xDur of [1.1, 0.99] as const) {
+    await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', xDur));
+    const caseMedia = { ...media, X: { ...media.X, durationSec: xDur } };
+    const yStart = Number((1.5 + xDur).toFixed(2));
+    for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+      const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'BXAY' };
+      const { doc, body } = stitchCase({
+        id: `deferred-overflow-3x1s-${xDur}-${mode}`,
+        shots: 'A1 B2 C- X-',
+        silent: 'C',
+        clips: '123',
+        voices: 'BXAY',
+        ...modeField,
+        sub: 'A/B/C',
+        voice: 'A/B~X/X~Y',
+      }, canvas, caseMedia);
+      const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+      const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+      const label = `${mode} (3x1s X=${xDur}s)`;
+      assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-', cues.get(2) ?? '-'].join('/'), 'A/B/C', label + ' captions');
+      assert.equal(audible(pcm, 0), 'A', label + ' A at 0 s');
+      assert.equal(audible(pcm, 1), 'B', label + ' B at 1 s');
+      assert.equal(audible(pcm, 1.5), 'X', label + ' X starts at 1.5 s');
+      assert.equal(audible(pcm, 2.2), 'X', label + ' X audible past 2 s');
+      assert.equal(audible(pcm, yStart), 'Y', label + ` Y starts at ${yStart} s`);
+      assert.equal(audible(pcm, xDur === 1.1 ? 2.7 : 2.6), 'Y', label + ' Y remains audible');
+    }
+  }
+
+  // Five-second video (2 s, 2 s, 1 s): X starts at 2.5 s while Y still waits for the 4 s cut.
   const timedMedia = { ...media };
   for (const [key, dur] of [['1', 2], ['2', 2], ['3', 1]] as const) {
     const file = path.join(project.rootDir, media[key].relativePath);
