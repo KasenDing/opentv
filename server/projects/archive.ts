@@ -401,9 +401,10 @@ async function projectArchive(
   }
   // The directory walk skips child symlinks but still needs a trusted root.
   await store.resolveAssetAbsolutePath(projectId, 'assets');
+  const existing = await listArchiveAssetFiles(project.rootDir, signal);
   const referencedPaths = await assets.resolve(
     inlinedAssets.values(),
-    mode === 'full' ? { existing: await listArchiveAssetFiles(project.rootDir, signal), index: rawIndex } : undefined,
+    mode === 'full' ? { full: true, existing, index: rawIndex } : { existing },
   );
   rootFolder.file('project.json', serialize(project));
 
