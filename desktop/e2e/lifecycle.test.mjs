@@ -589,13 +589,14 @@ test('desktop smoke launches suppress both reporters across subprocess and nativ
 });
 
 test('upgrade checks track process identity across Windows PID reuse while still failing on a stuck process', async t => {
-  const { assertProcessExited, captureProcessIdentity, readProcessIdentity } = await import('./lifecycle.mjs');
+  const { assertProcessExited, captureProcessIdentity, readProcessIdentity, until } = await import('./lifecycle.mjs');
   const esrch = Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
   const eperm = Object.assign(new Error('EPERM'), { code: 'EPERM' });
   const einval = Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
   const winRun = (stdout, status = 0, stderr = '') => (file, args) => {
     assert.equal(file, 'pwsh');
     assert.match(args.at(-1), /GetProcessById\(4321\)/);
+    assert.match(args.at(-1), /get_StartTime\(\).*Win32Exception.*NativeErrorCode -eq 5/);
     return { status, stdout, stderr };
   };
 
@@ -611,8 +612,14 @@ test('upgrade checks track process identity across Windows PID reuse while still
   }
   assert.throws(() => captureProcessIdentity(4321, { platform: 'win32', run: winRun('') }), /live process identity/);
   assert.throws(() => captureProcessIdentity(4321, {
-    platform: 'win32', run: winRun('{"pid":4321,"startTime":null,"name":"System","path":null}'),
+    platform: 'win32', run: winRun('{"pid":4321,"startTime":null,"accessDenied":true,"name":"System","path":null}'),
   }), /live process identity/);
+  assert.throws(() => readProcessIdentity(4321, {
+    platform: 'win32', run: winRun('{"pid":4321,"startTime":null,"accessDenied":false,"name":"OpenTV","path":null}'),
+  }), /start time/);
+  assert.throws(() => readProcessIdentity(4321, {
+    platform: 'win32', run: winRun('{"pid":4321,"startTime":null,"name":"OpenTV","path":null}'),
+  }), /start time/);
   assert.throws(() => readProcessIdentity(4321, { platform: 'win32', run: winRun('not-json') }));
   assert.throws(() => readProcessIdentity(4321, {
     platform: 'win32', run: winRun('{"pid":9999,"startTime":"134429805702907085","name":"OpenTV","path":null}'),
@@ -628,11 +635,29 @@ test('upgrade checks track process identity across Windows PID reuse while still
   }), null);
   assert.equal(lookups, 0);
 
-  // Unexpected probe or lookup errors fail closed.
+  // Unexpected probe or lookup errors (including missing startTime without access denial) fail closed and retry.
   assert.throws(() => assertProcessExited(original, { platform: 'win32', probe: () => { throw einval; } }), /EINVAL/);
   assert.throws(() => assertProcessExited(original, {
     platform: 'win32', probe: () => {}, run: winRun('', 1, 'pwsh failed'),
   }), /pwsh failed/);
+  assert.throws(() => assertProcessExited(original, {
+    platform: 'win32',
+    probe: () => {},
+    run: winRun('{"pid":4321,"startTime":null,"accessDenied":false,"name":"OpenTV","path":null}'),
+  }), /start time/);
+  let retryAttempts = 0;
+  const retriedExit = await until(() => assertProcessExited(original, {
+    platform: 'win32',
+    probe: () => {},
+    run: () => {
+      retryAttempts++;
+      return retryAttempts === 1
+        ? { status: 1, stdout: '', stderr: 'transient lookup error' }
+        : { status: 0, stdout: '', stderr: '' };
+    },
+  }), 5_000);
+  assert.equal(retriedExit, null);
+  assert.equal(retryAttempts, 2);
 
   // Same startTime means the original process is genuinely still alive.
   assert.throws(() => assertProcessExited(original, {
@@ -656,9 +681,9 @@ test('upgrade checks track process identity across Windows PID reuse while still
   const reusedSystem = assertProcessExited(original, {
     platform: 'win32',
     probe: () => { throw eperm; },
-    run: winRun('{"pid":4321,"startTime":null,"name":"System","path":null}'),
+    run: winRun('{"pid":4321,"startTime":null,"accessDenied":true,"name":"System","path":null}'),
   });
-  assert.deepEqual(reusedSystem, { pid: 4321, startTime: null, name: 'System', path: null });
+  assert.deepEqual(reusedSystem, { pid: 4321, startTime: null, accessDenied: true, name: 'System', path: null });
 
   // POSIX (macOS / Linux) lstart parsing, single-digit dates and names with spaces.
   const posixRun = (stdout, status = 0, stderr = '') => (file, args) => {
@@ -696,7 +721,12 @@ test('upgrade checks track process identity across Windows PID reuse while still
   const exited = once(child, 'exit');
   child.kill();
   await exited;
-  assert.equal(assertProcessExited(live, { run: realRun }), null);
+  const afterExit = assertProcessExited(live, { run: realRun });
+  assert.ok(
+    afterExit === null
+    || afterExit.accessDenied === true
+    || (afterExit.startTime !== null && afterExit.startTime !== live.startTime),
+  );
   const self = captureProcessIdentity(process.pid, { run: realRun });
   assert.equal(assertProcessExited({ ...self, startTime: '1' }, { run: realRun })?.startTime, self.startTime);
 });
@@ -750,7 +780,7 @@ test('replacement sidecar check accepts recycled PIDs only with a newer OS proce
     platform: 'win32', run: runWith(''),
   }), /replacement sidecar/);
   assert.throws(() => assertReplacementSidecar(before, freshRuntime, beforeProcess, {
-    platform: 'win32', run: runWith('{"pid":4321,"startTime":null,"name":"System","path":null}'),
+    platform: 'win32', run: runWith('{"pid":4321,"startTime":null,"accessDenied":true,"name":"System","path":null}'),
   }), /replacement sidecar/);
 });
 
