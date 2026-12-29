@@ -208,6 +208,18 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
     [['A', undefined], ['B', undefined], ['X', undefined], ['Y', undefined]],
   );
 
+  // Deferred overflow packs after bound dialogue even without trailing standalone narration,
+  // while overflow that already follows bound dialogue keeps its original slot.
+  const deferredNoStandalone = orderStitchAudioTracks([
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'Y', role: 'voiceover' as const, overflowOrder: 1 },
+  ]);
+  assert.deepEqual(
+    deferredNoStandalone.map(e => [e.id, e.packBeforeNextClip]),
+    [['A', undefined], ['X', true], ['Y', undefined]],
+  );
+
   // Deferred overflow ahead of trailing standalone narration may pack before the next clip cut when it fits.
   const deferredWithTrailing = orderStitchAudioTracks([
     { id: 'B', role: 'voiceover' as const, clipIndex: 1 },
@@ -791,5 +803,85 @@ test('deferred overflow leaves the next clip slot open for trailing narration wh
       assert.equal(audible(pcm, yEnd), 'Y', label + ` Y audible through ${yEnd} s`);
       assert.equal(audible(pcm, afterY), '', label + ' silence after 3 s Y');
     }
+  }
+});
+
+test('deferred overflow starts right after bound dialogue even without trailing standalone narration', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 3], ['2', 1]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', 0.5));
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 2.5));
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 0.5));
+  timedMedia.A = { ...media.A, durationSec: 0.5 };
+  timedMedia.X = { ...media.X, durationSec: 2.5 };
+  timedMedia.Y = { ...media.Y, durationSec: 0.5 };
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = (audio: string) =>
+      mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio };
+
+    // Deferred X, A: A plays 0..0.5 s, X starts immediately at 0.5 s and plays in full through 3 s.
+    const xa = stitchCase({
+      id: `deferred-overflow-xa-${mode}`,
+      shots: 'A1 B- X-',
+      silent: 'B',
+      clips: '12',
+      voices: 'XA',
+      ...modeField('XA'),
+      sub: 'A/B',
+      voice: 'A~X/-',
+    }, canvas, timedMedia);
+    const xaOut = await renderOutput(server, xa.doc, xa.body, project.rootDir);
+    assert.equal(audible(xaOut.pcm, 0), 'A', `${mode} X,A: A at 0 s`);
+    assert.equal(audible(xaOut.pcm, 0.5), 'X', `${mode} X,A: X starts at 0.5 s`);
+    assert.equal(audible(xaOut.pcm, 1.5), 'X', `${mode} X,A: X mid`);
+    assert.equal(audible(xaOut.pcm, 2.75), 'X', `${mode} X,A: X full through 2.75 s`);
+    assert.equal(audible(xaOut.pcm, 3), '', `${mode} X,A: silent after X ends`);
+
+    // Deferred X, A, Y (Y is trailing overflow): A at 0 s, X at 0.5..3 s, Y at 3..3.5 s.
+    const xay = stitchCase({
+      id: `deferred-overflow-xay-overflow-${mode}`,
+      shots: 'A1 B- X- Y-',
+      silent: 'B',
+      clips: '12',
+      voices: 'XAY',
+      ...modeField('XAY'),
+      sub: 'A/B',
+      voice: 'A~X/Y',
+    }, canvas, timedMedia);
+    const xayOut = await renderOutput(server, xay.doc, xay.body, project.rootDir);
+    assert.equal(audible(xayOut.pcm, 0), 'A', `${mode} X,A,Y: A at 0 s`);
+    assert.equal(audible(xayOut.pcm, 0.5), 'X', `${mode} X,A,Y: X starts at 0.5 s`);
+    assert.equal(audible(xayOut.pcm, 2.75), 'X', `${mode} X,A,Y: X full through 2.75 s`);
+    assert.equal(audible(xayOut.pcm, 3), 'Y', `${mode} X,A,Y: Y at 3 s`);
+    assert.equal(audible(xayOut.pcm, 3.25), 'Y', `${mode} X,A,Y: Y tail at 3.25 s`);
+  }
+
+  // Non-moved overflow already following bound dialogue (A, X) retains its existing 3 s clip slot.
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 0.5));
+  const trailingOnlyMedia = { ...timedMedia, X: { ...media.X, durationSec: 0.5 } };
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'AX' };
+    const ax = stitchCase({
+      id: `non-moved-overflow-ax-${mode}`,
+      shots: 'A1 B- X-',
+      silent: 'B',
+      clips: '12',
+      voices: 'AX',
+      ...modeField,
+      sub: 'A/B',
+      voice: 'A/X',
+    }, canvas, trailingOnlyMedia);
+    const axOut = await renderOutput(server, ax.doc, ax.body, project.rootDir);
+    assert.equal(audible(axOut.pcm, 0), 'A', `${mode} A,X: A at 0 s`);
+    assert.equal(audible(axOut.pcm, 0.5), '', `${mode} A,X: gap before 3 s cut remains silent`);
+    assert.equal(audible(axOut.pcm, 3), 'X', `${mode} A,X: non-moved X keeps 3 s slot`);
+    assert.equal(audible(axOut.pcm, 3.25), 'X', `${mode} A,X: non-moved X tail`);
   }
 });

@@ -140,8 +140,8 @@ export interface StitchOrderableAudioTrack {
 // Sequential alignment advances a shared voice cursor. Sort bound shot dialogue by cut,
 // defer earlier scripted overflow after the final bound cut in script order, and keep
 // standalone narration, music and sound effects in place (recording a preferred slot when
-// deferring earlier overflow opens a gap before a later bound cut, and allowing deferred
-// overflow to pack before a trailing narration slot when time permits).
+// deferring earlier overflow opens a gap before a later bound cut, and packing deferred
+// overflow after bound dialogue without consuming the next clip cut).
 export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
   tracks: T[],
 ): Array<T & { preferredClipIndex?: number; fitBeforeClipIndex?: number; packBeforeNextClip?: boolean }> {
@@ -217,17 +217,13 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
       }
     }
 
-    const hasTrailingStandalone = aligned.slice(lastBoundIdx + 1)
-      .some(track => track.overflowOrder === undefined);
     let nextOverflow = 0;
     for (let i = 0; i < aligned.length; i++) {
       if (!movedOverflow.has(i) && i <= lastBoundIdx) continue;
       const track = aligned[i];
       if (track.overflowOrder !== undefined) {
         const next = overflow[nextOverflow++];
-        orderedVoices.push(movedOverflow.has(i) && hasTrailingStandalone
-          ? { ...next, packBeforeNextClip: true }
-          : next);
+        orderedVoices.push(movedOverflow.has(i) ? { ...next, packBeforeNextClip: true } : next);
       } else {
         orderedVoices.push(track);
       }
