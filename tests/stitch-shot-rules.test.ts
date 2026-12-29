@@ -745,3 +745,51 @@ test('deferred overflow uses available time after bound dialogue so trailing nar
     assert.equal(audible(pcm, 4), 'Y', label + ' Y remains audible at 4 s');
   }
 });
+
+test('deferred overflow leaves the next clip slot open for trailing narration when bound dialogue fills shot 1', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 1], ['2', 3], ['3', 1]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 0.5));
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 3));
+  timedMedia.X = { ...media.X, durationSec: 0.5 };
+  timedMedia.Y = { ...media.Y, durationSec: 3 };
+
+  for (const aDur of [1, 1.05] as const) {
+    await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', aDur));
+    const caseMedia = { ...timedMedia, A: { ...media.A, durationSec: aDur } };
+    const xStart = aDur;
+    const yStart = aDur === 1 ? 1.5 : 1.55;
+    const yEnd = aDur === 1 ? 4.3 : 4.35;
+    const afterY = aDur === 1 ? 4.6 : 4.65;
+
+    for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+      const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'XAY' };
+      const { doc, body } = stitchCase({
+        id: `deferred-overflow-xay-${aDur}-${mode}`,
+        shots: 'A1 B- C- X-',
+        silent: 'BC',
+        clips: '123',
+        voices: 'XAY',
+        ...modeField,
+        sub: 'A/B/C',
+        voice: 'A/X~Y/Y',
+      }, canvas, caseMedia);
+      const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+      const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+      const label = `${mode} (A=${aDur}s)`;
+      assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-', cues.get(4) ?? '-'].join('/'), 'A/B/C', label + ' captions');
+      assert.equal(audible(pcm, 0), 'A', label + ' A starts at 0 s');
+      assert.equal(audible(pcm, xStart), 'X', label + ` X starts at ${xStart} s`);
+      assert.equal(audible(pcm, yStart), 'Y', label + ` Y starts at ${yStart} s`);
+      assert.equal(audible(pcm, 3), 'Y', label + ' Y mid audible');
+      assert.equal(audible(pcm, yEnd), 'Y', label + ` Y audible through ${yEnd} s`);
+      assert.equal(audible(pcm, afterY), '', label + ' silence after 3 s Y');
+    }
+  }
+});
