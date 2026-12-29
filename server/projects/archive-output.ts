@@ -4,9 +4,11 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
 import { connectedImageAssets } from '../../shared/canvas-inputs.ts';
-import type { AssetItem, AssetRef, CanvasDocument, CanvasEdge, CanvasNode, MissingArchiveAsset } from '../../shared/types.ts';
+import type { AgentSession, AssetItem, AssetRef, CanvasDocument, CanvasEdge, CanvasNode, MissingArchiveAsset } from '../../shared/types.ts';
 import { archiveFileTarget, isArchiveMetadata } from './archive-reader.ts';
-import { readdir, stat } from './project-files.ts';
+import { storedAsset } from './asset-paths.ts';
+import { readdir, readFile, stat } from './project-files.ts';
+import { PORTABLE_SESSIONS, RUNTIME_SESSIONS } from './session-files.ts';
 import type { ProjectStore } from './store.ts';
 
 function safeAssetPath(value: string) {
@@ -252,12 +254,13 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
 
     // Decide after resolving every spelling, so a lone legacy trailing dot survives.
     for (const source of candidates) {
+      const file = shared.get(source);
+      if (full && !file && !full.existing.has(source)) continue;
       const name = archiveFileTarget(source);
       if (!name) continue;
       const alias = name !== source && occupied.has(name);
       if (!alias && !isArchiveMetadata(source)) continue;
       // Write directly under the existing root so renames add no ZIP folders.
-      const file = shared.get(source);
       const dir = file?.targetRoot ?? 'assets';
       const id = randomUUID();
       const leaf = id + path.posix.extname(name);
@@ -280,6 +283,93 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
   }
 
   return { add, resolve, withSourcePath };
+}
+
+export function sessionDocument(
+  data: Buffer,
+  newProjectId?: string,
+  assetTargets?: ReadonlyMap<string, string>,
+  ownerProjectId?: string,
+): AgentSession | undefined {
+  let session: AgentSession;
+  try {
+    session = JSON.parse(data.toString('utf8'));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // A corrupt session cannot be safely normalized or redacted.
+    return undefined;
+  }
+  if (!session || typeof session !== 'object' || Array.isArray(session)) return undefined;
+  delete session.billing;
+  delete session.turnError;
+  delete session.localDraft;
+  delete session.textTarget;
+  const projectId = session.projectId || ownerProjectId;
+  const mapAttachments = (attachments: AssetRef[]) => attachments.map((asset) => {
+    const stored = storedAsset(asset, projectId);
+    if (stored.sourceProjectId) return stored;
+    const target = assetTargets?.get(stored.relativePath) ??
+      (stored.relativePath !== stored.relativePath.trim() ? assetTargets?.get(stored.relativePath.trim()) : undefined);
+    return target ? { ...stored, relativePath: target } : stored;
+  });
+  for (const list of [session.messages, session.queuedMessages]) {
+    for (const message of Array.isArray(list) ? list : []) {
+      if (Array.isArray(message?.attachments)) {
+        message.attachments = mapAttachments(message.attachments);
+      }
+    }
+  }
+  if (newProjectId) session.projectId = newProjectId;
+  return session;
+}
+
+export async function collectSessionAssetPaths(
+  projectRoot: string,
+  projectId: string,
+  add: ArchiveAssetVisitor,
+  signal?: AbortSignal,
+): Promise<void> {
+  const collectFromSession = (session: AgentSession) => {
+    for (const list of [session.messages, session.queuedMessages]) {
+      for (const message of Array.isArray(list) ? list : []) {
+        for (const asset of Array.isArray(message?.attachments) ? message.attachments : []) {
+          if (!asset.sourceProjectId && asset.relativePath) {
+            add({ relativePath: asset.relativePath }, 'relativePath');
+          }
+        }
+      }
+    }
+  };
+  const runtimeNames = new Set<string>();
+  const runtimeDir = path.join(projectRoot, RUNTIME_SESSIONS);
+  if (existsSync(runtimeDir)) {
+    for (const entry of await readdir(runtimeDir, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      if (!entry.isFile() || entry.name.startsWith('.') || !entry.name.endsWith('.json')) continue;
+      const session = sessionDocument(await readFile(path.join(runtimeDir, entry.name), { signal }), undefined, undefined, projectId);
+      if (session && `${session.id}.json` === entry.name && Array.isArray(session.messages)) {
+        runtimeNames.add(entry.name);
+        collectFromSession(session);
+      }
+    }
+  }
+  const walkPortable = async (relPrefix: string) => {
+    const absDir = path.join(projectRoot, relPrefix);
+    if (!existsSync(absDir)) return;
+    for (const entry of await readdir(absDir, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const rel = `${relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        await walkPortable(rel);
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        if (relPrefix === PORTABLE_SESSIONS && runtimeNames.has(entry.name)) continue;
+        const session = sessionDocument(await readFile(path.join(projectRoot, rel), { signal }), undefined, undefined, projectId);
+        if (session) collectFromSession(session);
+      }
+    }
+  };
+  await walkPortable(PORTABLE_SESSIONS);
 }
 
 export const compression = { compression: 'DEFLATE', compressionOptions: { level: 6 } } as const;

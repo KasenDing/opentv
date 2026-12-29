@@ -1057,6 +1057,238 @@ test('full backup-with-sessions updates session attachment paths for renamed met
   assert.deepEqual(await readFile(path.join(imported.project.rootDir, renamed)), png);
 });
 
+for (const missingPath of ['assets/desktop.ini', 'assets/__MACOSX/x.png'] as const) {
+  test(`full backup keeps absent local ${missingPath} at its original path so restoring it repairs all references`, async t => {
+    const { store, project } = await fixture(t);
+    const presentPng = makeValidPng(45, 190, 90);
+    const recoveredPng = makeValidPng(210, 30, 120);
+    await mkdir(path.join(project.rootDir, 'assets/sub'), { recursive: true });
+    await writeFile(path.join(project.rootDir, 'assets/sub/desktop.ini'), presentPng);
+
+    const missingRef = {
+      id: 'missing', name: path.posix.basename(missingPath), kind: 'image' as const, relativePath: missingPath,
+      createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+    };
+    const presentRef = {
+      id: 'present', name: 'desktop.ini', kind: 'image' as const, relativePath: 'assets/sub/desktop.ini',
+      createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+    };
+    await store.updateAssetIndex(project, index => {
+      index[missingPath] = missingRef;
+      index[presentRef.relativePath] = presentRef;
+    });
+    await store.updateProject(project.id, {
+      coverAssetPath: missingPath,
+      entities: [entity(missingPath)],
+    });
+    const storyRel = 'interactive/story.json';
+    await mkdir(path.join(project.rootDir, 'interactive'), { recursive: true });
+    await writeFile(path.join(project.rootDir, storyRel), JSON.stringify({
+      startNodeId: 'start',
+      nodes: [{ id: 'start', media: { assetPath: missingPath } }],
+    }));
+    const sessionBody = (id: string) => JSON.stringify({
+      id, projectId: project.id,
+      messages: [{ id: 'm1', role: 'user', content: 'hi', createdAt: project.createdAt, attachments: [missingRef] }],
+    });
+    await writeFile(path.join(project.rootDir, 'sessions/portable.json'), sessionBody('portable'));
+    await mkdir(path.join(project.rootDir, 'agent/sessions'), { recursive: true });
+    await writeFile(path.join(project.rootDir, 'agent/sessions/runtime.json'), sessionBody('runtime'));
+
+    const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+    await rm(project.rootDir, { recursive: true });
+    const imported = await importProjectZip(store, buffer);
+    assert.equal(imported.missingAssets, undefined);
+
+    // Restoring the missing PNG at its original path repairs all five references.
+    const restoredAbs = path.join(imported.project.rootDir, missingPath);
+    await mkdir(path.dirname(restoredAbs), { recursive: true });
+    await writeFile(restoredAbs, recoveredPng);
+
+    const index = await store.readAssetIndex(imported.project.rootDir);
+    const story = JSON.parse(await readFile(path.join(imported.project.rootDir, storyRel), 'utf8'));
+    const portable = JSON.parse(await readFile(path.join(imported.project.rootDir, 'sessions/portable.json'), 'utf8'));
+    const runtime = JSON.parse(await readFile(path.join(imported.project.rootDir, 'sessions/runtime.json'), 'utf8'));
+
+    assert.equal(imported.project.coverAssetPath, missingPath);
+    assert.equal(imported.project.entities?.[0].refAssetPath, missingPath);
+    assert.equal(story.nodes[0].media.assetPath, missingPath);
+    assert.equal(index[missingPath]?.relativePath, missingPath);
+    assert.equal(portable.messages[0].attachments[0].relativePath, missingPath);
+    assert.equal(runtime.messages[0].attachments[0].relativePath, missingPath);
+    for (const rel of [
+      imported.project.coverAssetPath!,
+      imported.project.entities![0].refAssetPath!,
+      story.nodes[0].media.assetPath as string,
+      index[missingPath].relativePath,
+      portable.messages[0].attachments[0].relativePath as string,
+      runtime.messages[0].attachments[0].relativePath as string,
+    ]) {
+      assert.deepEqual(await readFile(path.join(imported.project.rootDir, rel)), recoveredPng);
+    }
+
+    // Existing metadata-named files still round-trip under safe renamed paths.
+    const presentKey = Object.entries(index).find(([, item]) => item.id === 'present')?.[0];
+    assert.ok(presentKey && presentKey !== 'assets/sub/desktop.ini');
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, presentKey)), presentPng);
+  });
+}
+
+for (const mode of ['full', 'lightweight'] as const) {
+  test(`${mode} export preserves incomplete imageMask and imageExpand records without throwing`, async t => {
+    const { store, project, canvas } = await fixture(t);
+    const maskPng = makeValidPng(15, 25, 35);
+    await writeFile(path.join(project.rootDir, 'assets/mask.png'), maskPng);
+    await store.updateCanvas(project.id, canvas.id, { nodes: [
+      {
+        id: 'missing-source', type: 'image', position: { x: 0, y: 0 },
+        data: {
+          label: 'Missing source', nodeType: 'image', status: 'idle',
+          imageMask: { relativePath: 'assets/mask.png', imageCount: 1, route: 'test' } as unknown as NonNullable<typeof canvas.nodes[number]['data']['imageMask']>,
+          imageExpand: { picture: { x: 0, y: 0, width: 1, height: 1 } } as unknown as NonNullable<typeof canvas.nodes[number]['data']['imageExpand']>,
+        },
+      },
+      {
+        id: 'non-string-source', type: 'image', position: { x: 20, y: 0 },
+        data: {
+          label: 'Non-string source', nodeType: 'image', status: 'idle',
+          imageMask: { relativePath: 'assets/mask.png', source: 42, imageCount: 1, route: 'test' } as unknown as NonNullable<typeof canvas.nodes[number]['data']['imageMask']>,
+          imageExpand: { source: null, picture: { x: 0, y: 0, width: 1, height: 1 } } as unknown as NonNullable<typeof canvas.nodes[number]['data']['imageExpand']>,
+        },
+      },
+    ] });
+
+    const { buffer } = await exportProjectZip(store, project.id, { mode });
+    await rm(project.rootDir, { recursive: true });
+    const imported = await importProjectZip(store, buffer);
+    assert.equal(imported.missingAssets, undefined);
+    const [first, second] = imported.canvas.nodes;
+    assert.equal(first.data.imageMask?.relativePath, 'assets/mask.png');
+    assert.equal(first.data.imageMask?.source, undefined);
+    assert.deepEqual(first.data.imageExpand, { picture: { x: 0, y: 0, width: 1, height: 1 } });
+    assert.equal(second.data.imageMask?.source as unknown, 42);
+    assert.equal(second.data.imageExpand?.source as unknown, null);
+  });
+}
+
+test('full backup-with-sessions keeps foreign attachments tied to their owner across portable and runtime sessions', async t => {
+  const { store, project } = await fixture(t);
+  const foreign = (await store.createProject({ name: 'Foreign' })).project;
+  const localPng = makeValidPng(200, 10, 10);
+  const foreignPng = makeValidPng(10, 10, 200);
+  await writeFile(path.join(project.rootDir, 'assets/desktop.ini'), localPng);
+  await writeFile(path.join(foreign.rootDir, 'assets/desktop.ini'), foreignPng);
+
+  const localRef = {
+    id: 'local', name: 'desktop.ini', kind: 'image' as const, relativePath: 'assets/desktop.ini',
+    createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+  };
+  const foreignRef = {
+    id: 'foreign', name: 'desktop.ini', kind: 'image' as const, relativePath: 'assets/desktop.ini',
+    sourceProjectId: foreign.id, createdAt: foreign.createdAt,
+  };
+  await store.updateAssetIndex(project, index => { index[localRef.relativePath] = localRef; });
+
+  const makeSession = (id: string) => JSON.stringify({
+    id, projectId: project.id,
+    messages: [{ id: 'm1', role: 'user', content: 'compare', createdAt: project.createdAt, attachments: [localRef, foreignRef] }],
+  });
+  await writeFile(path.join(project.rootDir, 'sessions/portable.json'), makeSession('portable'));
+  await mkdir(path.join(project.rootDir, 'agent/sessions'), { recursive: true });
+  await writeFile(path.join(project.rootDir, 'agent/sessions/runtime.json'), makeSession('runtime'));
+
+  const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const index = await store.readAssetIndex(imported.project.rootDir);
+  const renamedLocal = Object.keys(index)[0];
+  assert.ok(renamedLocal && renamedLocal !== 'assets/desktop.ini');
+
+  for (const rel of ['sessions/portable.json', 'sessions/runtime.json']) {
+    const session = JSON.parse(await readFile(path.join(imported.project.rootDir, rel), 'utf8'));
+    const [restoredLocal, restoredForeign] = session.messages[0].attachments;
+    assert.equal(restoredLocal.relativePath, renamedLocal);
+    assert.equal(restoredLocal.sourceProjectId, undefined);
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, restoredLocal.relativePath)), localPng);
+    assert.equal(restoredForeign.sourceProjectId, foreign.id);
+    assert.equal(restoredForeign.relativePath, 'assets/desktop.ini');
+    const foreignAbs = await store.resolveAssetAbsolutePath(restoredForeign.sourceProjectId, restoredForeign.relativePath);
+    assert.deepEqual(await readFile(foreignAbs), foreignPng);
+  }
+});
+
+test('full backup-with-sessions retains unindexed session-only metadata assets in both session layouts', async t => {
+  const { store, project } = await fixture(t);
+  const portablePng = makeValidPng(30, 160, 210);
+  const runtimePng = makeValidPng(210, 160, 30);
+  await mkdir(path.join(project.rootDir, 'assets/__MACOSX'), { recursive: true });
+  await writeFile(path.join(project.rootDir, 'assets/desktop.ini'), portablePng);
+  await writeFile(path.join(project.rootDir, 'assets/__MACOSX/chat.png'), runtimePng);
+
+  await writeFile(path.join(project.rootDir, 'sessions/portable.json'), JSON.stringify({
+    id: 'portable', projectId: project.id,
+    messages: [{
+      id: 'm1', role: 'user', content: 'portable', createdAt: project.createdAt,
+      attachments: [{ id: 'p1', name: 'desktop.ini', kind: 'image', relativePath: 'assets/desktop.ini', createdAt: project.createdAt }],
+    }],
+  }));
+  await mkdir(path.join(project.rootDir, 'agent/sessions'), { recursive: true });
+  await writeFile(path.join(project.rootDir, 'agent/sessions/runtime.json'), JSON.stringify({
+    id: 'runtime', projectId: project.id,
+    messages: [{
+      id: 'm2', role: 'user', content: 'runtime', createdAt: project.createdAt,
+      attachments: [{ id: 'r1', name: 'chat.png', kind: 'image', relativePath: 'assets/__MACOSX/chat.png', createdAt: project.createdAt }],
+    }],
+  }));
+
+  const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+
+  const portable = JSON.parse(await readFile(path.join(imported.project.rootDir, 'sessions/portable.json'), 'utf8'));
+  const runtime = JSON.parse(await readFile(path.join(imported.project.rootDir, 'sessions/runtime.json'), 'utf8'));
+  const portableRel = portable.messages[0].attachments[0].relativePath;
+  const runtimeRel = runtime.messages[0].attachments[0].relativePath;
+  assert.notEqual(portableRel, 'assets/desktop.ini');
+  assert.notEqual(runtimeRel, 'assets/__MACOSX/chat.png');
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, portableRel)), portablePng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, runtimeRel)), runtimePng);
+});
+
+test('full backup-with-sessions updates queued message attachments alongside regular messages in both session layouts', async t => {
+  const { store, project } = await fixture(t);
+  const png = makeValidPng(90, 40, 180);
+  await writeFile(path.join(project.rootDir, 'assets/desktop.ini'), png);
+  const ref = {
+    id: 'q1', name: 'desktop.ini', kind: 'image' as const, relativePath: 'assets/desktop.ini',
+    createdAt: project.createdAt, projectId: project.id, projectName: project.name, source: 'local' as const,
+  };
+  await store.updateAssetIndex(project, index => { index[ref.relativePath] = ref; });
+
+  const makeSession = (id: string) => JSON.stringify({
+    id, projectId: project.id,
+    messages: [{ id: 'm1', role: 'user', content: 'sent', createdAt: project.createdAt, attachments: [ref] }],
+    queuedMessages: [{ id: 'qm1', requestId: 'req-1', content: 'queued', createdAt: 1, updatedAt: 1, attachments: [ref] }],
+  });
+  await writeFile(path.join(project.rootDir, 'sessions/portable.json'), makeSession('portable'));
+  await mkdir(path.join(project.rootDir, 'agent/sessions'), { recursive: true });
+  await writeFile(path.join(project.rootDir, 'agent/sessions/runtime.json'), makeSession('runtime'));
+
+  const { buffer } = await exportProjectZip(store, project.id, 'backup-with-sessions');
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const index = await store.readAssetIndex(imported.project.rootDir);
+  const renamed = Object.keys(index)[0];
+  assert.ok(renamed && renamed !== 'assets/desktop.ini');
+
+  for (const rel of ['sessions/portable.json', 'sessions/runtime.json']) {
+    const session = JSON.parse(await readFile(path.join(imported.project.rootDir, rel), 'utf8'));
+    assert.equal(session.messages[0].attachments[0].relativePath, renamed);
+    assert.equal(session.queuedMessages[0].attachments[0].relativePath, renamed);
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, renamed)), png);
+  }
+});
+
 for (const filename of ['12:34.png', 'old..']) {
   test('full export preserves #451 archive filename restrictions for ' + filename, { skip: process.platform === 'win32' }, async t => {
     const { store, project, canvas } = await fixture(t);
