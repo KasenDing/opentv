@@ -385,6 +385,10 @@ export class WorkflowExecutor {
     return this.canvasLedger.withWriteQueue(projectId, canvasId, fn);
   }
 
+  drainCanvasWrites(): Promise<void> {
+    return this.canvasLedger.drainWrites();
+  }
+
   private recordCanvasTransition(
     projectId: string,
     canvasId: string,

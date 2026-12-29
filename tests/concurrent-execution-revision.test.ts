@@ -5,6 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { computeStructuralCanvasRevision, TurnGuard } from '../server/agents/turn-guard.ts';
 import { CanvasRevisionConflictError } from '../server/projects/store.ts';
+import { CanvasTransitionLedger } from '../server/workflows/canvas-transitions.ts';
+import type { CanvasDocument } from '../shared/types.ts';
 import { createQuotaFixture } from './fixtures/opendesign-quota.ts';
 
 function pauseNextProjectMetaWrite(t: Parameters<typeof createQuotaFixture>[0]) {
@@ -202,4 +204,103 @@ test('genuine external user edit during queued execution still throws CanvasRevi
     state.videoAttempts.some((a) => (a.prompt === queuedPrompt || a.prompt === 'edited by user') && a.status === 200),
     false,
   );
+});
+
+test('resolveLaunchRevision serializes its pending-write re-read ahead of newly queued executor writes', async (t) => {
+  const ledger = new CanvasTransitionLedger();
+  const projectId = 'proj-1';
+  const canvasId = 'canvas-1';
+  const makeCanvas = (revision: string): CanvasDocument => ({
+    id: canvasId,
+    projectId,
+    name: 'Main',
+    revision,
+    nodes: [],
+    edges: [],
+    viewport: { x: 0, y: 0, zoom: 1 },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  });
+  const scope = {
+    runId: 'run-launch',
+    targetNodeIds: new Set(['v1']),
+    protectedNodeIds: new Set(['v1']),
+  };
+
+  let diskRevision = 'rev-2';
+  const releaseWrite1 = Promise.withResolvers<void>();
+  const readStarted = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  const releaseWrite2 = Promise.withResolvers<void>();
+  const releaseWrite3 = Promise.withResolvers<void>();
+  t.after(() => {
+    releaseWrite1.resolve();
+    releaseRead.resolve();
+    releaseWrite2.resolve();
+    releaseWrite3.resolve();
+  });
+  let write2Started = false;
+
+  // write1 has already replaced canvas.json (rev-2) but has not recorded rev-1 -> rev-2 yet.
+  const write1 = ledger.withWriteQueue(projectId, canvasId, async () => {
+    await releaseWrite1.promise;
+    ledger.record(projectId, canvasId, 'rev-1', 'rev-2', 'transient', ['v3'], 'run-other-1');
+  });
+
+  // Launch saw rev-2 before write1 recorded its transition, so the first canAdvance check misses.
+  const resolvePromise = ledger.resolveLaunchRevision(
+    projectId,
+    makeCanvas('rev-2'),
+    'rev-1',
+    scope,
+    () => true,
+    async () => {
+      readStarted.resolve();
+      await releaseRead.promise;
+      return makeCanvas(diskRevision);
+    },
+  );
+
+  // Queue a second executor write after resolveLaunchRevision starts waiting on write1.
+  const write2 = ledger.withWriteQueue(projectId, canvasId, async () => {
+    write2Started = true;
+    diskRevision = 'rev-3';
+    await releaseWrite2.promise;
+    ledger.record(projectId, canvasId, 'rev-2', 'rev-3', 'transient', ['v3'], 'run-other-2');
+  });
+
+  releaseWrite1.resolve();
+  await write1;
+  await readStarted.promise;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // write2 must not interleave with resolveLaunchRevision's re-read.
+  assert.equal(write2Started, false);
+
+  releaseRead.resolve();
+  const resolved = await resolvePromise;
+  assert.equal(resolved.expectedRevision, 'rev-2');
+  assert.equal(resolved.canvas.revision, 'rev-2');
+
+  releaseWrite2.resolve();
+  await write2;
+  assert.equal(write2Started, true);
+  assert.equal(ledger.canFastForward(projectId, canvasId, 'rev-1', 'rev-3', scope), true);
+
+  // Pending write followed by an unrecorded external revision must still reject.
+  const write3 = ledger.withWriteQueue(projectId, canvasId, async () => {
+    await releaseWrite3.promise;
+    ledger.record(projectId, canvasId, 'rev-3', 'rev-4', 'transient', ['v3'], 'run-other-3');
+  });
+  const rejectPromise = ledger.resolveLaunchRevision(
+    projectId,
+    makeCanvas('rev-external'),
+    'rev-3',
+    scope,
+    () => true,
+    async () => makeCanvas('rev-external'),
+  );
+  releaseWrite3.resolve();
+  await write3;
+  await assert.rejects(rejectPromise, CanvasRevisionConflictError);
 });

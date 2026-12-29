@@ -54,14 +54,22 @@ export class CanvasTransitionLedger {
     const key = this.scopeKey(projectId, canvasId);
     const prev = this.writeQueues.get(key) ?? Promise.resolve();
     const next = prev.then(fn);
-    // fail-open: keep subsequent queued writes running even if an earlier write rejects.
-    const tail = next.then(() => undefined, () => undefined);
-    this.writeQueues.set(key, tail);
-    return next.finally(() => {
+    let tail: Promise<void>;
+    const release = () => {
       if (this.writeQueues.get(key) === tail) {
         this.writeQueues.delete(key);
       }
-    });
+    };
+    // fail-open: keep subsequent queued writes running even if an earlier write rejects.
+    tail = next.then(release, release);
+    this.writeQueues.set(key, tail);
+    return next;
+  }
+
+  async drainWrites(): Promise<void> {
+    while (this.writeQueues.size > 0) {
+      await Promise.all(this.writeQueues.values());
+    }
   }
 
   record(
@@ -184,14 +192,14 @@ export class CanvasTransitionLedger {
     if (canAdvance(canvas)) {
       return { canvas, expectedRevision: canvas.revision };
     }
-    const pendingWrite = this.writeQueues.get(this.scopeKey(projectId, canvas.id));
-    if (pendingWrite) {
-      await pendingWrite;
-      const latest = await getCanvas();
-      if (expectedRevision === latest.revision || canAdvance(latest)) {
-        return { canvas: latest, expectedRevision: latest.revision };
-      }
-      throw new CanvasRevisionConflictError(expectedRevision, latest.revision ?? '');
+    if (this.writeQueues.has(this.scopeKey(projectId, canvas.id))) {
+      return this.withWriteQueue(projectId, canvas.id, async () => {
+        const latest = await getCanvas();
+        if (expectedRevision === latest.revision || canAdvance(latest)) {
+          return { canvas: latest, expectedRevision: latest.revision };
+        }
+        throw new CanvasRevisionConflictError(expectedRevision, latest.revision ?? '');
+      });
     }
     throw new CanvasRevisionConflictError(expectedRevision, canvas.revision ?? '');
   }
