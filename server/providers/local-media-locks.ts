@@ -33,6 +33,7 @@ import {
   isProcessDead,
   isSqliteBusy,
   isValidExternalHolderPath,
+  MediaLockConflictError,
   OWNER_KIND,
   OWNER_TABLE,
   ownerFileName,
@@ -308,6 +309,7 @@ async function tryTakeOverHolder(lockDir: string, accessPolicy: LockAccessPolicy
     };
   } catch (error) {
     closeDb(probe.db);
+    if (error instanceof MediaLockConflictError) return { status: 'foreign' };
     if (!(await existingStat(lockDir))) return { status: 'retry' };
     return { status: 'blocked', error };
   }

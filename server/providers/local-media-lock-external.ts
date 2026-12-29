@@ -21,6 +21,7 @@ import {
   isOpenTvHolderDb,
   isProcessDead,
   isSqliteBusy,
+  MediaLockConflictError,
   OWNER_TABLE,
   ownerFileName,
   ownerTmpName,
@@ -62,7 +63,6 @@ export async function cleanupStageDir(stageDir: string, db?: DatabaseSync) {
   if (db) closeDb(db);
   await bestEffort(() => unlinkInDir(stageDir, 'owner.json'));
   await bestEffort(() => unlinkInDir(stageDir, 'o'));
-  await bestEffort(() => unlinkInDir(stageDir, '.t'));
   await bestEffort(() => unlinkInDir(stageDir, 'holder.db'));
   await bestEffort(() => rmdirIfEmpty(stageDir));
 }
@@ -369,6 +369,7 @@ export async function inspectExternalDirLock(
       };
     } catch (error) {
       await bestEffort(() => releaseHolderOnly(nextHolderDir, db, holderStat));
+      if (error instanceof MediaLockConflictError) return { status: 'foreign' };
       if (!(await existingStat(lockDir))) return { status: 'retry' };
       return { status: 'blocked', error };
     }
@@ -424,6 +425,7 @@ export async function inspectExternalDirLock(
     };
   } catch (error) {
     closeDb(probe.db);
+    if (error instanceof MediaLockConflictError) return { status: 'foreign' };
     if (!(await existingStat(lockDir))) return { status: 'retry' };
     return { status: 'blocked', error };
   }

@@ -9,7 +9,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { ownerFileName, resolveTempLockRoot } from '../server/providers/local-media-lock-fs.ts';
+import {
+  MediaLockConflictError,
+  ownerFileName,
+  resolveTempLockRoot,
+  SHORT_OWNER_TMP_NAMES,
+  writeOwnerFile,
+} from '../server/providers/local-media-lock-fs.ts';
 import { withMediaSaveLocks } from '../server/providers/local-media-locks.ts';
 import { LocalMediaSaveError, saveLocalMedia } from '../server/providers/local-media-save.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
@@ -478,6 +484,32 @@ test('in-process competing wait on withMediaSaveLocks times out after 15s with E
   await holder;
 });
 
+function buildLongDirSegments(baseLen: number, prefix: string, targetLen: number): string[] {
+  const segments: string[] = [];
+  let currentLen = baseLen;
+  let step = 0;
+  while (currentLen < targetLen) {
+    const needed = targetLen - currentLen;
+    const segLen = needed <= 101 ? needed - 1 : needed - 101 === 1 ? 99 : 100;
+    const tag = step === 0 ? prefix : 'd';
+    const seg = segLen <= tag.length ? 'a'.repeat(segLen) : tag + 'x'.repeat(segLen - tag.length);
+    segments.push(seg);
+    currentLen += 1 + seg.length;
+    step++;
+  }
+  return segments;
+}
+
+async function makeDirOfLength(base: string, prefix: string, targetLen: number): Promise<string> {
+  let cur = base;
+  for (const seg of buildLongDirSegments(base.length, prefix, targetLen)) {
+    cur = join(cur, seg);
+    await mkdir(cur, { recursive: true });
+  }
+  assert.equal(cur.length, targetLen);
+  return cur;
+}
+
 test('long destination paths (463..4072 chars) leave no lock on fresh saves, other filenames, or interrupted retries on POSIX', async t => {
   if (process.platform === 'win32') {
     t.skip('POSIX long paths are tested on Linux/macOS');
@@ -491,18 +523,7 @@ test('long destination paths (463..4072 chars) leave no lock on fresh saves, oth
     ? [463, 465, 467, 519, 919, 3019, 4050, 4060, 4066, 4070, 4072]
     : [463, 465, 467, 519];
   for (const targetLen of lengths) {
-    let cur = base;
-    let step = 0;
-    while (cur.length < targetLen) {
-      const remaining = targetLen - cur.length - 1;
-      const prefix = step === 0 ? `L${targetLen}_` : 'd';
-      const segLen = Math.min(100, remaining);
-      const seg = segLen <= prefix.length ? 'a'.repeat(Math.max(1, segLen)) : prefix + 'x'.repeat(segLen - prefix.length);
-      cur = join(cur, seg);
-      await mkdir(cur, { recursive: true });
-      step++;
-    }
-    assert.equal(cur.length, targetLen);
+    const cur = await makeDirOfLength(base, `L${targetLen}_`, targetLen);
     const lockDir = join(cur, '.opentv-media.lock');
     const shot = join(cur, 'shot.png');
     const other = join(cur, 'other.png');
@@ -568,18 +589,7 @@ test('long destination paths (463..4072 chars) leave no lock on fresh saves, oth
 
   // Beyond PATH_MAX for lockDir markers (4074 bytes on Linux): fails cleanly without leaving any lock or stage dir behind.
   if (process.platform === 'linux') {
-    let cur = base;
-    let step = 0;
-    while (cur.length < 4074) {
-      const remaining = 4074 - cur.length - 1;
-      const prefix = step === 0 ? 'L4074_' : 'd';
-      const segLen = Math.min(100, remaining);
-      const seg = segLen <= prefix.length ? 'a'.repeat(Math.max(1, segLen)) : prefix + 'x'.repeat(segLen - prefix.length);
-      cur = join(cur, seg);
-      await mkdir(cur, { recursive: true });
-      step++;
-    }
-    assert.equal(cur.length, 4074);
+    const cur = await makeDirOfLength(base, 'L4074_', 4074);
     await assert.rejects(
       saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: makeValidPng(499), mimeType: 'image/png' }] }, join(cur, 'a.png')),
       { code: 'ENAMETOOLONG' },
@@ -913,5 +923,120 @@ test('symlinked TMPDIR and symlinked system /tmp resolve cleanly for hard-linked
   } else {
     const resolved = await resolveTempLockRoot(false);
     assert.ok(resolved.root);
+  }
+});
+
+test('writeOwnerFile never deletes pre-existing temp markers and preserves unrelated .t across retries', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'media keep-tmp-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const keepBytes = Buffer.from('keep me');
+  const accessPolicy = { dirMode: 0o700, fileMode: 0o600 };
+
+  // 1. Direct writeOwnerFile with pre-existing regular file at owner.<pid>.<token>.tmp leaves it untouched.
+  const dirFile = join(base, 'pre-file');
+  await mkdir(dirFile);
+  const tokFile = '11111111-2222-3333-4444-555555555555';
+  const fullTmpPath = join(dirFile, `owner.${process.pid}.${tokFile}.tmp`);
+  await writeFile(fullTmpPath, keepBytes);
+  await assert.rejects(
+    writeOwnerFile(dirFile, tokFile, accessPolicy),
+    error => error instanceof MediaLockConflictError && error.code === 'EEXIST',
+  );
+  assert.deepEqual(await readFile(fullTmpPath), keepBytes);
+
+  // 2. Pre-existing directory or symlink/junction at owner.<pid>.<token>.tmp is also preserved.
+  const dirCollision = join(base, 'pre-dir');
+  await mkdir(dirCollision);
+  const tokDir = '22222222-2222-3333-4444-555555555555';
+  const dirTmpPath = join(dirCollision, `owner.${process.pid}.${tokDir}.tmp`);
+  await mkdir(dirTmpPath);
+  await writeFile(join(dirTmpPath, 'inside.txt'), keepBytes);
+  await assert.rejects(
+    writeOwnerFile(dirCollision, tokDir, accessPolicy),
+    error => error instanceof MediaLockConflictError && error.code === 'EEXIST',
+  );
+  assert.deepEqual(await readFile(join(dirTmpPath, 'inside.txt')), keepBytes);
+
+  const dirSym = join(base, 'pre-sym');
+  const symTarget = join(base, 'sym-target');
+  await Promise.all([mkdir(dirSym), mkdir(symTarget)]);
+  const tokSym = '33333333-2222-3333-4444-555555555555';
+  const symTmpPath = join(dirSym, `owner.${process.pid}.${tokSym}.tmp`);
+  await symlink(symTarget, symTmpPath, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(
+    writeOwnerFile(dirSym, tokSym, accessPolicy),
+    error => error instanceof MediaLockConflictError && error.code === 'EEXIST',
+  );
+  assert.equal((await lstat(symTmpPath)).isSymbolicLink(), true);
+
+  // 3. End-to-end: abandoned lock dir containing unrelated .t ("keep me") survives two consecutive saves.
+  const dirE2e = join(base, 'e2e');
+  const lockE2e = join(dirE2e, '.opentv-media.lock');
+  await mkdir(lockE2e, { recursive: true });
+  const deadToken = '44444444-2222-3333-4444-555555555555';
+  createOpenTvDb(join(lockE2e, 'holder.db'), deadToken, 999_999_999);
+  await writeFile(
+    join(lockE2e, 'owner.json'),
+    JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: deadToken }),
+  );
+  const dotT = join(lockE2e, '.t');
+  await writeFile(dotT, keepBytes);
+  const shot = join(dirE2e, 'shot.png');
+  const b1 = makeValidPng(441);
+  const b2 = makeValidPng(442);
+  await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b1, mimeType: 'image/png' }] }, shot);
+  await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b2, mimeType: 'image/png' }] }, shot);
+  assert.deepEqual(await readFile(shot), b2);
+  assert.deepEqual(await readFile(dotT), keepBytes);
+
+  // 4. Linux 4068, 4070, and 4072-byte destination directories: unrelated .t ("keep me") in an
+  // abandoned lock directory survives two consecutive saves byte-for-byte via short fallback markers,
+  // and occupying every short temp candidate fails fast without removing any file.
+  if (process.platform === 'linux') {
+    const sysTmp = await realpath('/tmp');
+    for (const targetLen of [4068, 4070, 4072]) {
+      const cur = await makeDirOfLength(base, `T${targetLen}_`, targetLen);
+      const lockDir = join(cur, '.opentv-media.lock');
+      await mkdir(lockDir);
+      const dirStat = await lstat(cur);
+      const holderDir = join(sysTmp, `.opentv-media-h-${dirStat.dev}-${dirStat.ino}.lock`);
+      t.after(() => rm(holderDir, { recursive: true, force: true }));
+      await mkdir(holderDir, { recursive: true });
+      const holderPath = join(holderDir, 'holder.db');
+      const abandonedTok = '55555555-2222-3333-4444-555555555555';
+      createOpenTvDb(holderPath, abandonedTok, 999_999_999);
+      await writeFile(
+        join(lockDir, ownerFileName(lockDir)),
+        JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: abandonedTok, holder: holderPath }),
+      );
+      const longDotT = join(lockDir, '.t');
+      await writeFile(longDotT, keepBytes);
+
+      const out1 = join(cur, 'first.png');
+      const out2 = join(cur, 'second.png');
+      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b1, mimeType: 'image/png' }] }, out1);
+      assert.deepEqual(await readFile(out1), b1);
+      assert.deepEqual(await readFile(longDotT), keepBytes);
+
+      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b2, mimeType: 'image/png' }] }, out2);
+      assert.deepEqual(await readFile(out2), b2);
+      assert.deepEqual(await readFile(longDotT), keepBytes);
+
+      if (targetLen === 4068) {
+        for (const name of SHORT_OWNER_TMP_NAMES) {
+          await writeFile(join(lockDir, name), Buffer.from(`keep-${name}`));
+        }
+        const started = performance.now();
+        await assert.rejects(
+          saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b1, mimeType: 'image/png' }] }, join(cur, 'third.png')),
+          { code: 'EEXIST' },
+        );
+        assert.ok(performance.now() - started < 5_000, 'all-candidates-occupied collision should fail fast');
+        for (const name of SHORT_OWNER_TMP_NAMES) {
+          assert.deepEqual(await readFile(join(lockDir, name)), Buffer.from(`keep-${name}`));
+        }
+      }
+    }
   }
 });

@@ -10,6 +10,10 @@ import { copyFile, lstat, mkdtemp, open, readdir, realpath, rename, rm, rmdir, s
 export const OWNER_KIND = 'opentv-media-lock';
 export const OWNER_TABLE = 'opentv_media_lock';
 export const INIT_DB_RE = /^\.init-(?:(\d+)-)?[0-9a-f-]+\.db$/i;
+export const SHORT_OWNER_TMP_NAMES = [
+  '.t', '.u', '.v', '.w', '.x', '.y', '.z',
+  '.0', '.1', '.2', '.3', '.4', '.5', '.6', '.7', '.8', '.9',
+] as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SQLITE_BUSY = 5;
@@ -64,12 +68,16 @@ export function ownerFileName(lockDir: string): 'owner.json' | 'o' {
   return 'owner.json';
 }
 
-export function ownerTmpName(lockDir: string, pid: number, token: string): string {
+export function ownerTmpCandidates(lockDir: string, pid: number, token: string): string[] {
   const full = `owner.${pid}.${token}.tmp`;
-  if (!exceedsPosixPathBudget(path.join(lockDir, full))) return full;
+  if (!exceedsPosixPathBudget(path.join(lockDir, full))) return [full];
   const short = `.o${token.slice(0, 6)}`;
-  if (!exceedsPosixPathBudget(path.join(lockDir, short))) return short;
-  return '.t';
+  if (!exceedsPosixPathBudget(path.join(lockDir, short))) return [short];
+  return [...SHORT_OWNER_TMP_NAMES];
+}
+
+export function ownerTmpName(lockDir: string, pid: number, token: string): string {
+  return ownerTmpCandidates(lockDir, pid, token)[0];
 }
 
 async function resolveWritableDirectory(dir: string): Promise<{ dir?: string; error?: unknown }> {
@@ -530,22 +538,39 @@ export async function writeOwnerFileDirect(
 export async function writeOwnerFile(lockDir: string, token: string, accessPolicy: LockAccessPolicy, holder?: string) {
   if (!isValidUuid(token)) throw new Error('Invalid lock token.');
   const fileName = ownerFileName(lockDir);
-  const tmpName = ownerTmpName(lockDir, process.pid, token);
-  const tmpPath = assertContainedPath(lockDir, path.join(lockDir, tmpName));
   const ownerPath = assertContainedPath(lockDir, path.join(lockDir, fileName));
   const payload = JSON.stringify(
     holder
       ? { kind: OWNER_KIND, version: 1, pid: process.pid, token, holder }
       : { kind: OWNER_KIND, version: 1, pid: process.pid, token },
   );
-  try {
-    await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    await applyLockAccess(tmpPath, accessPolicy, false);
-    await rename(tmpPath, ownerPath);
-  } catch (error) {
-    await bestEffort(() => unlinkInDir(lockDir, tmpName));
-    throw error;
+  const candidates = ownerTmpCandidates(lockDir, process.pid, token);
+  for (const tmpName of candidates) {
+    const tmpPath = assertContainedPath(lockDir, path.join(lockDir, tmpName));
+    let createdTmp = false;
+    try {
+      let handle;
+      try {
+        handle = await open(tmpPath, 'wx', 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
+      createdTmp = true;
+      try {
+        await handle.writeFile(payload, 'utf8');
+      } finally {
+        await handle.close();
+      }
+      await applyLockAccess(tmpPath, accessPolicy, false);
+      await rename(tmpPath, ownerPath);
+      return;
+    } catch (error) {
+      if (createdTmp) await bestEffort(() => unlinkInDir(lockDir, tmpName));
+      throw error;
+    }
   }
+  throw foreignLockError(lockDir);
 }
 
 export async function readOwnerFile(ownerPath: string): Promise<LockOwner | 'missing' | 'foreign' | { blocked: unknown }> {
@@ -596,7 +621,7 @@ export async function unlinkVerifiedOwnerTmp(lockDir: string, pid: number, token
     }
   }
 
-  for (const shortName of [`.o${token.slice(0, 6)}`, `o.${token.slice(0, 8)}.t`, '.t']) {
+  for (const shortName of [`.o${token.slice(0, 6)}`, `o.${token.slice(0, 8)}.t`, ...SHORT_OWNER_TMP_NAMES]) {
     const shortPath = assertContainedPath(lockDir, path.join(lockDir, shortName));
     if (exceedsPosixPathBudget(shortPath)) continue;
     const shortInfo = await existingStat(shortPath);
