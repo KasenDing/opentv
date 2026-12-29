@@ -1,7 +1,7 @@
 import { cloneConnections } from './clone-connections.ts';
 import { visitCanvasMedia } from './canvas-assets.ts';
 import { copyFile, link, mkdir, rm, readdir, readFile, realpath, stat, inLibrary } from './project-files.ts';
-import { collectCanvasReferencedPaths, collectSafePaths, compression, compressedStream, lightweightAssets, resolvePaddedAsset } from './archive-output.ts';
+import { collectCanvasReferencedPaths, collectSafePaths, compression, compressedStream, lightweightAssets, resolvePaddedAsset, rewriteCanvasEditSources } from './archive-output.ts';
 import { isWorkflowSource } from '../../shared/media-refs.ts';
 import { BRAND } from '../../shared/brand.ts';
 import type { ZipFile } from 'yauzl';
@@ -306,6 +306,7 @@ async function projectArchive(
   const serialize = await archiveSerializer(project.rootDir);
 
   const inlinedAssets = new Map<string, { absPath: string; targetRoot: string; targetRelPath: string; ref: AssetRef }>();
+  const inlinedSources = new Map<string, { targetRelPath: string }>();
   // An earlier import may already own the same shared path. Give this snapshot its own namespace.
   const snapshotId = randomUUID();
   const missingPath = missingPathAllocator();
@@ -336,9 +337,9 @@ async function projectArchive(
     const copy: AssetRef = { ...ref, relativePath: targetRelPath };
     delete copy.sourceProjectId;
     if (!isExternalAssetUrl(copy.url)) delete copy.url;
-    if (!inlinedAssets.has(key)) {
-      inlinedAssets.set(key, { absPath: sourceAbs, targetRoot, targetRelPath, ref: copy });
-    }
+    const entry = inlinedAssets.get(key) ?? { absPath: sourceAbs, targetRoot, targetRelPath, ref: copy };
+    inlinedAssets.set(key, entry);
+    inlinedSources.set(`${ref.sourceProjectId}:${ref.relativePath}`, entry);
     return copy;
   };
 
@@ -466,12 +467,10 @@ async function projectArchive(
 
   const missingAssets: MissingArchiveAsset[] = [];
   for (const { rel, canvas } of processedCanvases) {
-    for (const { data } of canvas.nodes) {
-      const mask = data.imageMask;
-      if (!mask) continue;
-      const local = inlinedAssets.get(`${mask.sourceProjectId}:${mask.source}`);
-      data.imageMask = { ...mask, source: local?.targetRelPath ?? mask.source, sourceProjectId: undefined, route: '' };
-    }
+    rewriteCanvasEditSources(
+      canvas, project.id, assets.rewrittenPath,
+      (owner, source) => inlinedSources.get(`${owner}:${source}`)?.targetRelPath,
+    );
     checkCanvasAssets(canvas, name => !!rootFolder.file(name), missingAssets);
     rootFolder.file(rel, serialize(canvas));
   }

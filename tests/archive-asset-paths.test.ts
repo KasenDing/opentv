@@ -8,6 +8,8 @@ import { makeValidPng } from './fixtures/media.ts';
 import { exportProjectZip, importProjectZip } from '../server/projects/archive.ts';
 import { lightweightAssets } from '../server/projects/archive-output.ts';
 import { ProjectStore } from '../server/projects/store.ts';
+import { resolveEditInputs } from '../server/workflows/image-inputs.ts';
+import { NodeValidationError } from '../shared/node-validation.ts';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'archive-paths-'));
@@ -331,4 +333,214 @@ test('a stale entity path below a regular file does not abort lightweight export
   const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
   const zip = await JSZip.loadAsync(buffer);
   assert.equal(await zip.file(/\/cover\.png$/)[0].async('string'), 'cover');
+});
+
+for (const scenario of [
+  { label: 'padded local path', shared: false, file: 'assets/padded.png', refPath: ' assets/padded.png ' },
+  { label: 'local metadata filename', shared: false, file: 'assets/desktop.ini', refPath: 'assets/desktop.ini' },
+  { label: 'local colliding trailing dot', shared: false, file: 'assets/hero.', refPath: 'assets/hero.', sibling: 'assets/hero' },
+  { label: 'padded local metadata filename', shared: false, file: 'assets/__MACOSX/p.png', refPath: ' assets/__MACOSX/p.png ' },
+  { label: 'padded shared image', shared: true, file: 'assets/shared.png', refPath: ' assets/shared.png ' },
+  { label: 'shared colliding trailing dot', shared: true, file: 'assets/hero.', refPath: ' assets/hero. ', sibling: 'assets/hero' },
+  { label: 'shared metadata filename', shared: true, file: 'assets/desktop.ini', refPath: 'assets/desktop.ini' },
+]) {
+  test(`lightweight round-trips preserve mask and expansion inputs for ${scenario.label}`, async t => {
+    const { store, project, canvas } = await fixture(t);
+    const sourceProject = scenario.shared ? (await store.createProject({ name: 'Shared Source' })).project : project;
+    const sourcePng = makeValidPng(20, 140, 220);
+    const maskPng = makeValidPng(240, 240, 240);
+    const siblingPng = makeValidPng(220, 40, 40);
+    const writeAsset = async (rootDir: string, rel: string, data: Buffer) => {
+      const abs = path.join(rootDir, rel);
+      await mkdir(path.dirname(abs), { recursive: true });
+      await writeFile(abs, data);
+    };
+    await writeAsset(sourceProject.rootDir, scenario.file, sourcePng);
+    if (scenario.sibling) await writeAsset(sourceProject.rootDir, scenario.sibling, siblingPng);
+    const maskRel = 'assets/mask.png';
+    await writeAsset(project.rootDir, maskRel, maskPng);
+
+    const firstInput = {
+      id: 'first', name: path.posix.basename(scenario.file), kind: 'image' as const,
+      relativePath: scenario.refPath, createdAt: sourceProject.createdAt,
+      ...(scenario.shared ? { sourceProjectId: sourceProject.id } : {}),
+    };
+    const siblingRef = scenario.sibling
+      ? {
+          id: 'sib', name: path.posix.basename(scenario.sibling), kind: 'image' as const,
+          relativePath: scenario.sibling, createdAt: sourceProject.createdAt,
+          ...(scenario.shared ? { sourceProjectId: sourceProject.id } : {}),
+        }
+      : undefined;
+    const expandPicture = { x: 40, y: 10, width: 120, height: 80 };
+    const expandCrop = { x: 10, y: 0, width: 180, height: 100 };
+
+    const nodes = [
+      {
+        id: 'masked', type: 'image' as const, position: { x: 0, y: 0 },
+        data: {
+          label: 'Masked', nodeType: 'image' as const, status: 'idle' as const,
+          providerId: 'openai-compatible', model: 'gpt-image-1', mode: 'image-to-image' as const,
+          inputAssets: [firstInput],
+          imageMask: {
+            relativePath: maskRel, source: scenario.refPath, imageCount: 1, route: 'private-route',
+            ...(scenario.shared ? { sourceProjectId: sourceProject.id } : {}),
+          },
+        },
+      },
+      ...(!scenario.shared
+        ? [{
+            id: 'expanded', type: 'image' as const, position: { x: 200, y: 0 },
+            data: {
+              label: 'Expanded', nodeType: 'image' as const, status: 'idle' as const,
+              providerId: 'opendesign-account', model: 'fixture', mode: 'image-to-image' as const,
+              inputAssets: [firstInput],
+              imageExpand: { source: scenario.refPath, picture: expandPicture, crop: expandCrop },
+            },
+          }]
+        : []),
+      ...(siblingRef
+        ? [{
+            id: 'sibling-holder', type: 'image' as const, position: { x: 400, y: 0 },
+            data: { label: 'Sibling', nodeType: 'image' as const, status: 'completed' as const, outputAssets: [siblingRef] },
+          }]
+        : []),
+    ];
+    await store.updateCanvas(project.id, canvas.id, { nodes });
+
+    let current = project;
+    for (let round = 0; round < 2; round++) {
+      const { buffer } = await exportProjectZip(store, current.id, { mode: 'lightweight' });
+      if (scenario.shared && round === 0) await rm(sourceProject.rootDir, { recursive: true, force: true });
+      await rm(current.rootDir, { recursive: true, force: true });
+
+      const imported = await importProjectZip(store, buffer);
+      const maskedNode = imported.canvas.nodes.find(n => n.id === 'masked')!;
+      const maskedInput = maskedNode.data.inputAssets![0];
+      assert.equal(maskedInput.sourceProjectId, undefined);
+      assert.equal(maskedNode.data.imageMask?.sourceProjectId, undefined);
+      assert.equal(maskedNode.data.imageMask?.route, '');
+      assert.equal(maskedNode.data.imageMask?.imageCount, 1);
+      assert.equal(maskedNode.data.imageMask?.source, maskedInput.relativePath);
+      const maskedAbs = await store.resolveAssetAbsolutePath(imported.project.id, maskedInput.relativePath);
+      assert.deepEqual(await readFile(maskedAbs), sourcePng);
+      const maskedWithRoute = {
+        ...maskedNode,
+        data: { ...maskedNode.data, imageMask: { ...maskedNode.data.imageMask!, route: 'rebound-route' } },
+      };
+      const maskInputs = await resolveEditInputs(
+        store, imported.project.id, maskedWithRoute,
+        { path: maskedAbs, ref: maskedInput }, new Set([maskedAbs]),
+      );
+      assert.ok(maskInputs.resolvedMask);
+      assert.equal(maskInputs.resolvedMask.route, 'rebound-route');
+      assert.deepEqual(await readFile(maskInputs.resolvedMask.path), maskPng);
+
+      if (!scenario.shared) {
+        const expandedNode = imported.canvas.nodes.find(n => n.id === 'expanded')!;
+        const expandedInput = expandedNode.data.inputAssets![0];
+        assert.equal(expandedNode.data.imageExpand?.source, expandedInput.relativePath);
+        assert.deepEqual(expandedNode.data.imageExpand?.picture, expandPicture);
+        assert.deepEqual(expandedNode.data.imageExpand?.crop, expandCrop);
+        const expandedAbs = await store.resolveAssetAbsolutePath(imported.project.id, expandedInput.relativePath);
+        assert.deepEqual(await readFile(expandedAbs), sourcePng);
+        const expandInputs = await resolveEditInputs(
+          store, imported.project.id, expandedNode,
+          { path: expandedAbs, ref: expandedInput }, new Set([expandedAbs]),
+        );
+        assert.ok(expandInputs.expandInput);
+        assert.equal(expandInputs.expandInput.path, expandedAbs);
+        assert.deepEqual(expandInputs.expandInput.expand.picture, expandPicture);
+        assert.deepEqual(expandInputs.expandInput.expand.crop, expandCrop);
+      }
+      current = imported.project;
+    }
+  });
+}
+
+test('lightweight export keeps mismatched mask and expansion sources rejected without packing unreferenced files', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const { project: shared } = await store.createProject({ name: 'Shared' });
+  const aPng = makeValidPng(10, 20, 30);
+  const bPng = makeValidPng(40, 50, 60);
+  const maskPng = makeValidPng(255, 255, 255);
+  await writeFile(path.join(project.rootDir, 'assets/desktop.ini'), aPng);
+  await writeFile(path.join(project.rootDir, 'assets/unreferenced.png'), bPng);
+  await writeFile(path.join(project.rootDir, 'assets/mask.png'), maskPng);
+  await writeFile(path.join(shared.rootDir, 'assets/shared.png'), aPng);
+
+  const localInput = {
+    id: 'local', name: 'desktop.ini', kind: 'image' as const,
+    relativePath: 'assets/desktop.ini', createdAt: project.createdAt,
+  };
+  const sharedInput = {
+    id: 'shared', name: 'shared.png', kind: 'image' as const,
+    relativePath: ' assets/shared.png ', sourceProjectId: shared.id, createdAt: shared.createdAt,
+  };
+  await store.updateCanvas(project.id, canvas.id, {
+    nodes: [
+      {
+        id: 'bad-local-mask', type: 'image', position: { x: 0, y: 0 },
+        data: {
+          label: 'Bad local mask', nodeType: 'image', status: 'idle',
+          providerId: 'openai-compatible', model: 'gpt-image-1', mode: 'image-to-image',
+          inputAssets: [localInput],
+          imageMask: { relativePath: 'assets/mask.png', source: 'assets/unreferenced.png', imageCount: 1, route: 'r' },
+        },
+      },
+      {
+        id: 'bad-shared-mask', type: 'image', position: { x: 100, y: 0 },
+        data: {
+          label: 'Bad shared mask', nodeType: 'image', status: 'idle',
+          providerId: 'openai-compatible', model: 'gpt-image-1', mode: 'image-to-image',
+          inputAssets: [sharedInput],
+          // Missing sourceProjectId means this mask never belonged to the shared project's asset.
+          imageMask: { relativePath: 'assets/mask.png', source: ' assets/shared.png ', imageCount: 1, route: 'r' },
+        },
+      },
+      {
+        id: 'bad-local-expand', type: 'image', position: { x: 200, y: 0 },
+        data: {
+          label: 'Bad local expand', nodeType: 'image', status: 'idle',
+          providerId: 'opendesign-account', model: 'fixture', mode: 'image-to-image',
+          inputAssets: [localInput],
+          imageExpand: { source: 'assets/unreferenced.png', picture: { x: 0, y: 0, width: 10, height: 10 } },
+        },
+      },
+      {
+        id: 'bad-shared-expand', type: 'image', position: { x: 300, y: 0 },
+        data: {
+          label: 'Bad shared expand', nodeType: 'image', status: 'idle',
+          providerId: 'opendesign-account', model: 'fixture', mode: 'image-to-image',
+          inputAssets: [sharedInput],
+          imageExpand: { source: ' assets/shared.png ', picture: { x: 0, y: 0, width: 10, height: 10 } },
+        },
+      },
+    ],
+  });
+
+  const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+  const zip = await JSZip.loadAsync(buffer);
+  assert.equal(zip.file(/unreferenced\.png$/).length, 0);
+  await rm(shared.rootDir, { recursive: true, force: true });
+  await rm(project.rootDir, { recursive: true, force: true });
+
+  const imported = await importProjectZip(store, buffer);
+  for (const id of ['bad-local-mask', 'bad-shared-mask']) {
+    const node = imported.canvas.nodes.find(n => n.id === id)!;
+    const ref = node.data.inputAssets![0];
+    const abs = await store.resolveAssetAbsolutePath(imported.project.id, ref.relativePath);
+    const withRoute = { ...node, data: { ...node.data, imageMask: { ...node.data.imageMask!, route: 'rebound-route' } } };
+    await assert.rejects(
+      resolveEditInputs(store, imported.project.id, withRoute, { path: abs, ref }, new Set([abs])),
+      NodeValidationError,
+    );
+  }
+  for (const id of ['bad-local-expand', 'bad-shared-expand']) {
+    const node = imported.canvas.nodes.find(n => n.id === id)!;
+    const ref = node.data.inputAssets![0];
+    const abs = await store.resolveAssetAbsolutePath(imported.project.id, ref.relativePath);
+    const inputs = await resolveEditInputs(store, imported.project.id, node, { path: abs, ref }, new Set([abs]));
+    assert.equal(inputs.expandInput, undefined);
+  }
 });

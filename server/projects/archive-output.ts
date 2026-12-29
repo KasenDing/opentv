@@ -62,9 +62,33 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
   }
 }
 
+export function rewriteCanvasEditSources(
+  canvas: CanvasDocument,
+  projectId: string,
+  localSource: (value: string) => string,
+  sharedSource: (sourceProjectId: string, value: string) => string | undefined,
+): void {
+  for (const { data } of canvas.nodes) {
+    const mask = data.imageMask;
+    if (mask) {
+      const source = mask.sourceProjectId && mask.sourceProjectId !== projectId
+        ? sharedSource(mask.sourceProjectId, mask.source) ?? mask.source
+        : localSource(mask.source);
+      data.imageMask = { ...mask, source, sourceProjectId: undefined, route: '' };
+    }
+    if (data.imageExpand) {
+      const source = localSource(data.imageExpand.source);
+      if (source !== data.imageExpand.source) {
+        data.imageExpand = { ...data.imageExpand, source };
+      }
+    }
+  }
+}
+
 export function lightweightAssets(store: ProjectStore, projectId: string) {
   const targets = new Map<string, string>();
   const originals = new Map<string, string>();
+  const rewrites = new Map<string, string>();
   const deferred = new Map<string, Array<(path: string) => void>>();
   const add: ArchiveAssetVisitor = (record, key) => {
     const value = record[key];
@@ -109,9 +133,16 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     }
     for (const [value, source] of sources) {
       const dest = targets.get(source)!;
-      if (dest !== value) for (const update of deferred.get(value)!) update(dest);
+      if (dest !== value) {
+        rewrites.set(value, dest);
+        for (const update of deferred.get(value)!) update(dest);
+      }
     }
     return targets;
+  }
+
+  function rewrittenPath(value: string) {
+    return rewrites.get(value) ?? value;
   }
 
   // Recovery should point to the file the user can restore.
@@ -120,7 +151,7 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     return relativePath ? { ...item, relativePath } : item;
   }
 
-  return { add, resolve, withSourcePath };
+  return { add, resolve, rewrittenPath, withSourcePath };
 }
 
 export const compression = { compression: 'DEFLATE', compressionOptions: { level: 6 } } as const;
