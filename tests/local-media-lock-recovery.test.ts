@@ -1086,66 +1086,49 @@ test('replacing owner.json with unrelated content cannot bypass an active holder
   assert.equal(await readFile(ownerPath, 'utf8'), replacement, 'unrelated replacement owner.json was deleted or overwritten');
 });
 
-test('two consecutive retries recover abandoned .init-*.db and owner.*.tmp crash leftovers', async t => {
+test('two consecutive retries recover verified abandoned .init-*.db and matching owner.*.tmp crash leftovers', async t => {
   const deadPid = 999_999_999;
+  const retry1 = makeValidPng(211);
+  const retry2 = makeValidPng(212);
 
-  // Case 1: Uninitialized 0-byte .init-<deadPid>-<uuid>.db + orphaned journal.
+  // Case 1: Committed OpenTV .init-<deadPid>-<uuid>.db left before rename to holder.db.
   const dirInit = await realpath(await mkdtemp(join(tmpdir(), 'media crash-init-')));
   t.after(() => rm(dirInit, { recursive: true, force: true }));
   const initLockDir = join(dirInit, '.opentv-media.lock');
   await mkdir(initLockDir);
-  await writeFile(join(initLockDir, `.init-${deadPid}-11111111-1111-1111-1111-111111111111.db`), Buffer.alloc(0));
-  await writeFile(join(initLockDir, `.init-${deadPid}-11111111-1111-1111-1111-111111111111.db-journal`), Buffer.from('partial'));
+  const initDb = new DatabaseSync(join(initLockDir, `.init-${deadPid}-11111111-1111-1111-1111-111111111111.db`));
+  initDb.exec("PRAGMA journal_mode = DELETE; CREATE TABLE opentv_media_lock (kind TEXT NOT NULL, version INTEGER NOT NULL, token TEXT NOT NULL, pid INTEGER NOT NULL); INSERT INTO opentv_media_lock VALUES ('opentv-media-lock', 1, '11111111-1111-1111-1111-111111111111', 999999999);");
+  initDb.close();
 
-  const retry1 = makeValidPng(211);
-  const retry2 = makeValidPng(212);
   const targetInit = join(dirInit, 'frame.png');
   const tInit = performance.now();
   await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry1, mimeType: 'image/png' }] }, targetInit);
   await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry2, mimeType: 'image/png' }] }, targetInit);
-  assert.ok(performance.now() - tInit < 5_000, 'consecutive retries after uninitialized .init-*.db took too long');
+  assert.ok(performance.now() - tInit < 5_000, 'consecutive retries after verified .init-*.db took too long');
   assert.deepEqual(await readFile(targetInit), retry2);
   assert.equal((await readdir(dirInit)).some(name => name.startsWith('.opentv-media.lock')), false);
 
-  // Case 2: OpenTV holder.db + abandoned owner.*.tmp (both PID-tagged and legacy UUID formats).
+  // Case 2: OpenTV holder.db + matching owner.<pid>.<token>.tmp left by a crash during writeOwnerFile.
   const dirHolderTmp = await realpath(await mkdtemp(join(tmpdir(), 'media crash-owner-tmp-')));
   t.after(() => rm(dirHolderTmp, { recursive: true, force: true }));
   const tmpLockDir = join(dirHolderTmp, '.opentv-media.lock');
   await mkdir(tmpLockDir);
+  const crashedToken = '33333333-3333-3333-3333-333333333333';
   const staleDb = new DatabaseSync(join(tmpLockDir, 'holder.db'));
-  staleDb.exec("PRAGMA journal_mode = DELETE; CREATE TABLE opentv_media_lock (kind TEXT NOT NULL, version INTEGER NOT NULL, token TEXT NOT NULL, pid INTEGER NOT NULL); INSERT INTO opentv_media_lock VALUES ('opentv-media-lock', 1, 'old-token', 999999999);");
+  staleDb.exec(`PRAGMA journal_mode = DELETE; CREATE TABLE opentv_media_lock (kind TEXT NOT NULL, version INTEGER NOT NULL, token TEXT NOT NULL, pid INTEGER NOT NULL); INSERT INTO opentv_media_lock VALUES ('opentv-media-lock', 1, '${crashedToken}', ${deadPid});`);
   staleDb.close();
   await writeFile(
-    join(tmpLockDir, 'owner.22222222-2222-2222-2222-222222222222.tmp'),
-    '{"kind":"opentv-media-lock","version":1,"pid":999999999,"token":"22222222"}',
+    join(tmpLockDir, `owner.${deadPid}.${crashedToken}.tmp`),
+    JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: deadPid, token: crashedToken }),
   );
-  await writeFile(join(tmpLockDir, `owner.${deadPid}.33333333-3333-3333-3333-333333333333.tmp`), '');
 
   const targetHolderTmp = join(dirHolderTmp, 'frame.png');
   const tTmp = performance.now();
   await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry1, mimeType: 'image/png' }] }, targetHolderTmp);
   await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry2, mimeType: 'image/png' }] }, targetHolderTmp);
-  assert.ok(performance.now() - tTmp < 5_000, 'consecutive retries after holder.db + owner.*.tmp took too long');
+  assert.ok(performance.now() - tTmp < 5_000, 'consecutive retries after holder.db + matching owner.*.tmp took too long');
   assert.deepEqual(await readFile(targetHolderTmp), retry2);
   assert.equal((await readdir(dirHolderTmp)).some(name => name.startsWith('.opentv-media.lock')), false);
-
-  // Case 3: Abandoned owner.<deadPid>.<uuid>.tmp alone in .opentv-media.lock.
-  const dirOnlyTmp = await realpath(await mkdtemp(join(tmpdir(), 'media crash-only-tmp-')));
-  t.after(() => rm(dirOnlyTmp, { recursive: true, force: true }));
-  const onlyTmpLockDir = join(dirOnlyTmp, '.opentv-media.lock');
-  await mkdir(onlyTmpLockDir);
-  await writeFile(
-    join(onlyTmpLockDir, `owner.${deadPid}.44444444-4444-4444-4444-444444444444.tmp`),
-    '{"kind":"opentv-media-lock","version":1,"pid":999999999,"token":"44444444"}',
-  );
-
-  const targetOnlyTmp = join(dirOnlyTmp, 'frame.png');
-  const tOnly = performance.now();
-  await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry1, mimeType: 'image/png' }] }, targetOnlyTmp);
-  await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry2, mimeType: 'image/png' }] }, targetOnlyTmp);
-  assert.ok(performance.now() - tOnly < 5_000, 'consecutive retries after lone owner.*.tmp took too long');
-  assert.deepEqual(await readFile(targetOnlyTmp), retry2);
-  assert.equal((await readdir(dirOnlyTmp)).some(name => name.startsWith('.opentv-media.lock')), false);
 
   // Safety check: an unrelated populated SQLite DB named .init-<deadPid>-*.db is never deleted.
   const dirUserInit = await realpath(await mkdtemp(join(tmpdir(), 'media user-init-db-')));
@@ -1156,17 +1139,12 @@ test('two consecutive retries recover abandoned .init-*.db and owner.*.tmp crash
   const foreignInitDb = new DatabaseSync(userInitPath);
   foreignInitDb.exec("CREATE TABLE user_data (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO user_data (val) VALUES ('keep');");
   foreignInitDb.close();
+  const expectedForeignBytes = await readFile(userInitPath);
   await assert.rejects(
     saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: retry1, mimeType: 'image/png' }] }, join(dirUserInit, 'frame.png')),
     { code: 'EEXIST' },
   );
-  const checkForeign = new DatabaseSync(userInitPath, { readOnly: true });
-  try {
-    const rows = checkForeign.prepare('SELECT val FROM user_data').all() as Array<{ val: string }>;
-    assert.deepEqual(rows.map(r => r.val), ['keep']);
-  } finally {
-    checkForeign.close();
-  }
+  assert.deepEqual(await readFile(userInitPath), expectedForeignBytes);
 });
 
 test('dangling holder.db symlink fails cleanly within the lock timeout and is preserved', async t => {

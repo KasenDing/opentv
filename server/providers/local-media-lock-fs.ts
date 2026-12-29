@@ -1,28 +1,57 @@
 import { constants, type Stats } from 'node:fs';
 import { chmod, chown } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { assertActiveLibrary } from '../projects/library-scope.ts';
-import { lstat, open, readdir, rename, rmdir, unlink, writeFile } from '../projects/project-files.ts';
+import { copyFile, lstat, mkdtemp, open, readdir, rename, rm, rmdir, unlink, writeFile } from '../projects/project-files.ts';
 
 export const OWNER_KIND = 'opentv-media-lock';
 export const OWNER_TABLE = 'opentv_media_lock';
 export const INIT_DB_RE = /^\.init-(?:(\d+)-)?[0-9a-f-]+\.db$/i;
-export const INIT_JOURNAL_RE = /^\.init-(?:(\d+)-)?[0-9a-f-]+\.db-journal$/i;
-export const OWNER_TMP_RE = /^owner\.(?:(\d+)\.)?[0-9a-f-]+\.tmp$/i;
 
 const SQLITE_BUSY = 5;
+const SQLITE_READONLY = 8;
+const SQLITE_READONLY_RECOVERY = 776;
+const SQLITE_POSIX_MAX_PATH = 500;
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
-const OWNER_PREFIX = `{"kind":"${OWNER_KIND}"`;
 const MAX_OWNER_FILE_BYTES = 4096;
 const OPEN_READ_NOFOLLOW = process.platform === 'win32'
   ? constants.O_RDONLY
   : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 
-export type LockOwner = { token: string; pid: number };
+export type LockOwner = { token: string; pid: number; holder?: string };
 export type LockAccessPolicy = { dirMode: number; fileMode: number; gid?: number };
+export type HolderInspectResult = 'opentv' | 'opentv-uncommitted' | 'foreign' | 'busy' | 'missing' | { blocked: unknown };
 
 const PRIVATE_ACCESS: LockAccessPolicy = { dirMode: 0o700, fileMode: 0o600 };
+
+export function sqliteUri(file: string, query: string): string {
+  return `${pathToFileURL(path.resolve(file)).href}?${query}`;
+}
+
+export function exceedsSqlitePathLimit(filePath: string): boolean {
+  return process.platform !== 'win32' && Buffer.byteLength(`${filePath}-journal`, 'utf8') >= SQLITE_POSIX_MAX_PATH;
+}
+
+export function shortHolderRoot(): string {
+  const root = tmpdir();
+  if (process.platform !== 'win32' && Buffer.byteLength(root, 'utf8') >= 380) return '/tmp';
+  return root;
+}
+
+export function externalHolderDirName(lockDirStat: Stats): string {
+  return `.opentv-media-h-${lockDirStat.dev}-${lockDirStat.ino}.lock`;
+}
+
+export function isValidExternalHolderPath(holderPath: string, lockDirStat: Stats): boolean {
+  if (!path.isAbsolute(holderPath) || exceedsSqlitePathLimit(holderPath)) return false;
+  return (
+    path.basename(holderPath) === 'holder.db' &&
+    path.basename(path.dirname(holderPath)) === externalHolderDirName(lockDirStat)
+  );
+}
 
 export function busyError() {
   return Object.assign(
@@ -40,6 +69,12 @@ export function foreignLockError(lockPath: string) {
 
 export function isSqliteBusy(error: unknown) {
   return typeof error === 'object' && error !== null && (error as { errcode?: number }).errcode === SQLITE_BUSY;
+}
+
+function isSqliteReadonlyRecovery(error: unknown) {
+  if (typeof error !== 'object' || error === null) return false;
+  const code = (error as { errcode?: number }).errcode;
+  return code === SQLITE_READONLY_RECOVERY || code === SQLITE_READONLY;
 }
 
 export function isNotFound(error: unknown) {
@@ -165,13 +200,13 @@ export function sameFile(a: Stats, b: Stats | undefined): b is Stats {
   return Boolean(b && a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs);
 }
 
-export function isOpenTvHolderDb(db: DatabaseSync): boolean {
+export function readOpenTvHolderRow(db: DatabaseSync): LockOwner | undefined {
   const tables = db.prepare("SELECT type, name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name?: unknown }>;
-  if (tables.length !== 1 || tables[0]?.name !== OWNER_TABLE) return false;
+  if (tables.length !== 1 || tables[0]?.name !== OWNER_TABLE) return undefined;
   const rows = db.prepare(`SELECT kind, version, token, pid FROM ${OWNER_TABLE}`).all() as Array<Record<string, unknown>>;
-  if (rows.length !== 1) return false;
+  if (rows.length !== 1) return undefined;
   const row = rows[0];
-  return (
+  if (
     row.kind === OWNER_KIND &&
     row.version === 1 &&
     typeof row.token === 'string' &&
@@ -179,21 +214,14 @@ export function isOpenTvHolderDb(db: DatabaseSync): boolean {
     typeof row.pid === 'number' &&
     Number.isInteger(row.pid) &&
     row.pid > 0
-  );
+  ) {
+    return { token: row.token, pid: row.pid };
+  }
+  return undefined;
 }
 
-export function hasNonOpenTvTables(file: string): boolean {
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(file, { readOnly: true });
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name?: unknown }>;
-    return tables.some(table => table.name !== OWNER_TABLE);
-  } catch {
-    // fail-open: an uninitialized or unreadable init file cannot be verified as a user database here.
-    return false;
-  } finally {
-    db?.close();
-  }
+export function isOpenTvHolderDb(db: DatabaseSync): boolean {
+  return readOpenTvHolderRow(db) !== undefined;
 }
 
 async function readRegularPrefix(
@@ -248,7 +276,63 @@ export async function readSqliteDeleteHeader(file: string): Promise<'sqlite-dele
   return 'sqlite-delete';
 }
 
-export async function inspectHolderReadOnly(holderPath: string): Promise<'opentv' | 'foreign' | 'busy' | 'missing' | { blocked: unknown }> {
+// Inspect a hot-journal SQLite database on a disposable temp copy so an
+// unrelated database and its rollback journal are never mutated by a single byte.
+async function inspectHotJournalCopy(dbPath: string, journalPath: string): Promise<'opentv' | 'opentv-uncommitted' | 'foreign' | 'missing' | { blocked: unknown }> {
+  const probeDir = await mkdtemp(path.join(shortHolderRoot(), '.opentv-probe-'));
+  try {
+    const probeDb = path.join(probeDir, 'probe.db');
+    const probeJournal = `${probeDb}-journal`;
+    try {
+      await copyFile(dbPath, probeDb);
+      await copyFile(journalPath, probeJournal);
+    } catch (error) {
+      if (isNotFound(error)) return 'missing';
+      return { blocked: error };
+    }
+
+    let copyDb: DatabaseSync | undefined;
+    let rolledBackEmpty = false;
+    try {
+      copyDb = new DatabaseSync(sqliteUri(probeDb, 'mode=rw'));
+      if (isOpenTvHolderDb(copyDb)) return 'opentv';
+      const tables = copyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+      rolledBackEmpty = tables.length === 0;
+    } catch {
+      // fail-open: corrupt or unreadable hot-journal copy is treated as unverified/foreign.
+      return 'foreign';
+    } finally {
+      copyDb?.close();
+    }
+
+    if (!rolledBackEmpty) return 'foreign';
+
+    // A crash mid-COMMIT during initial schema creation rolls the copy back to
+    // zero tables; verify the uncommitted main pages contain solely OpenTV's table.
+    const immDbPath = path.join(probeDir, 'imm.db');
+    try {
+      await copyFile(dbPath, immDbPath);
+    } catch (error) {
+      if (isNotFound(error)) return 'missing';
+      return { blocked: error };
+    }
+    let immDb: DatabaseSync | undefined;
+    try {
+      immDb = new DatabaseSync(sqliteUri(immDbPath, 'immutable=1'), { readOnly: true });
+      return isOpenTvHolderDb(immDb) ? 'opentv-uncommitted' : 'foreign';
+    } catch {
+      // fail-open: unparseable uncommitted pages cannot establish OpenTV ownership.
+      return 'foreign';
+    } finally {
+      immDb?.close();
+    }
+  } finally {
+    await bestEffort(() => rm(probeDir, { recursive: true, force: true }));
+  }
+}
+
+export async function inspectHolderReadOnly(holderPath: string): Promise<HolderInspectResult> {
+  if (exceedsSqlitePathLimit(holderPath)) return 'foreign';
   const header = await readSqliteDeleteHeader(holderPath);
   if (header === 'missing') return 'missing';
   if (header === 'not-sqlite') return 'foreign';
@@ -260,6 +344,12 @@ export async function inspectHolderReadOnly(holderPath: string): Promise<'opentv
     return isOpenTvHolderDb(db) ? 'opentv' : 'foreign';
   } catch (error) {
     if (isSqliteBusy(error)) return 'busy';
+    if (isSqliteReadonlyRecovery(error)) {
+      const journalPath = `${holderPath}-journal`;
+      if ((await existingStat(journalPath))?.isFile()) {
+        return inspectHotJournalCopy(holderPath, journalPath);
+      }
+    }
     if (!(await existingStat(holderPath))) return 'missing';
     return { blocked: error };
   } finally {
@@ -267,10 +357,12 @@ export async function inspectHolderReadOnly(holderPath: string): Promise<'opentv
   }
 }
 
-export function tryExclusiveSqlite(file: string): { ok: true; db: DatabaseSync } | { ok: false; busy: boolean; error: unknown } {
+// Use SQLite URI mode=rw (without SQLITE_OPEN_CREATE) so concurrent recovery
+// can never recreate a zero-byte holder.db after another writer unlinks it.
+export function tryExclusiveSqliteNoCreate(file: string): { ok: true; db: DatabaseSync } | { ok: false; busy: boolean; error: unknown } {
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(file);
+    db = new DatabaseSync(sqliteUri(file, 'mode=rw'));
     db.exec('BEGIN EXCLUSIVE');
     return { ok: true, db };
   } catch (error) {
@@ -279,10 +371,14 @@ export function tryExclusiveSqlite(file: string): { ok: true; db: DatabaseSync }
   }
 }
 
-export async function writeOwnerFile(lockDir: string, token: string, accessPolicy: LockAccessPolicy) {
+export async function writeOwnerFile(lockDir: string, token: string, accessPolicy: LockAccessPolicy, holder?: string) {
   const tmpPath = path.join(lockDir, `owner.${process.pid}.${token}.tmp`);
   const ownerPath = path.join(lockDir, 'owner.json');
-  const payload = JSON.stringify({ kind: OWNER_KIND, version: 1, pid: process.pid, token });
+  const payload = JSON.stringify(
+    holder
+      ? { kind: OWNER_KIND, version: 1, pid: process.pid, token, holder }
+      : { kind: OWNER_KIND, version: 1, pid: process.pid, token },
+  );
   try {
     await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     await applyLockAccess(tmpPath, accessPolicy, false);
@@ -304,15 +400,23 @@ export async function readOwnerFile(ownerPath: string): Promise<LockOwner | 'mis
     if (
       parsed &&
       typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
       parsed.kind === OWNER_KIND &&
       parsed.version === 1 &&
       typeof parsed.token === 'string' &&
       parsed.token.length > 0 &&
       typeof parsed.pid === 'number' &&
       Number.isInteger(parsed.pid) &&
-      parsed.pid > 0
+      parsed.pid > 0 &&
+      (parsed.holder === undefined || (typeof parsed.holder === 'string' && parsed.holder.length > 0))
     ) {
-      return { token: parsed.token, pid: parsed.pid };
+      const keys = Object.keys(parsed);
+      const allowed = parsed.holder === undefined ? 4 : 5;
+      if (keys.length === allowed) {
+        return parsed.holder === undefined
+          ? { token: parsed.token, pid: parsed.pid }
+          : { token: parsed.token, pid: parsed.pid, holder: parsed.holder };
+      }
     }
     return 'foreign';
   } catch {
@@ -321,30 +425,12 @@ export async function readOwnerFile(ownerPath: string): Promise<LockOwner | 'mis
   }
 }
 
-export async function isOpenTvOwnerTmp(filePath: string, allowPartialPrefix: boolean): Promise<boolean> {
-  const info = await existingStat(filePath);
-  if (!info || !info.isFile() || info.nlink !== 1) return false;
-  const content = await readRegularPrefix(filePath, MAX_OWNER_FILE_BYTES, true);
-  if (!Buffer.isBuffer(content)) return false;
-  const text = content.toString('utf8');
-  return text.length === 0 || text.startsWith(OWNER_PREFIX) || (allowPartialPrefix && OWNER_PREFIX.startsWith(text));
-}
-
-export async function cleanAbandonedOwnerTmps(lockDir: string) {
-  let entries: string[];
-  try {
-    entries = await readdir(lockDir);
-  } catch (error) {
-    if (isNotFound(error)) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    if (!OWNER_TMP_RE.test(entry)) continue;
-    const tmpPath = path.join(lockDir, entry);
-    if (await isOpenTvOwnerTmp(tmpPath, true)) {
-      await bestEffort(() => unlinkIfPresent(tmpPath));
-    }
-  }
+// Only unlink a temp marker whose exact (pid, token) matches a verified OpenTV holder.
+export async function unlinkVerifiedOwnerTmp(lockDir: string, pid: number, token: string) {
+  const tmpPath = path.join(lockDir, `owner.${pid}.${token}.tmp`);
+  const info = await existingStat(tmpPath);
+  if (!info || !info.isFile() || info.nlink !== 1) return;
+  await bestEffort(() => unlinkIfPresent(tmpPath));
 }
 
 export async function canRemoveLockDir(lockDir: string): Promise<boolean> {
@@ -360,7 +446,7 @@ export async function canRemoveLockDir(lockDir: string): Promise<boolean> {
   return !sticky || dirInfo.uid === uid || parentInfo.uid === uid;
 }
 
-export async function hasUnexpectedEntries(lockDir: string): Promise<boolean> {
+export async function hasUnexpectedEntries(lockDir: string, allowed: ReadonlySet<string>): Promise<boolean> {
   let entries: string[];
   try {
     entries = await readdir(lockDir);
@@ -368,7 +454,7 @@ export async function hasUnexpectedEntries(lockDir: string): Promise<boolean> {
     if (isNotFound(error)) return false;
     return true;
   }
-  return entries.some(entry => entry !== 'holder.db' && entry !== 'holder.db-journal');
+  return entries.some(entry => !allowed.has(entry));
 }
 
 export async function unlinkOwnOwnerFile(ownerPath: string, token: string) {
