@@ -134,15 +134,17 @@ export interface StitchOrderableAudioTrack {
   overflowOrder?: number;
   preferredClipIndex?: number;
   fitBeforeClipIndex?: number;
+  packBeforeNextClip?: boolean;
 }
 
 // Sequential alignment advances a shared voice cursor. Sort bound shot dialogue by cut,
 // defer earlier scripted overflow after the final bound cut in script order, and keep
 // standalone narration, music and sound effects in place (recording a preferred slot when
-// deferring earlier overflow opens a gap before a later bound cut).
+// deferring earlier overflow opens a gap before a later bound cut, and allowing deferred
+// overflow to pack before a trailing narration slot when time permits).
 export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
   tracks: T[],
-): Array<T & { preferredClipIndex?: number; fitBeforeClipIndex?: number }> {
+): Array<T & { preferredClipIndex?: number; fitBeforeClipIndex?: number; packBeforeNextClip?: boolean }> {
   const isVoice = (track: T) => track.role !== 'bgm' && track.role !== 'sfx';
   const voices = tracks.filter(isVoice);
   const bound = voices
@@ -164,7 +166,7 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
     }
   }
 
-  type OrderedTrack = T & { preferredClipIndex?: number; fitBeforeClipIndex?: number };
+  type OrderedTrack = T & { preferredClipIndex?: number; fitBeforeClipIndex?: number; packBeforeNextClip?: boolean };
   let orderedVoices: OrderedTrack[];
   if (lastBoundIdx === -1 || !overflow.length) {
     let nextOverflow = 0;
@@ -215,11 +217,20 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
       }
     }
 
+    const hasTrailingStandalone = aligned.slice(lastBoundIdx + 1)
+      .some(track => track.overflowOrder === undefined);
     let nextOverflow = 0;
     for (let i = 0; i < aligned.length; i++) {
       if (!movedOverflow.has(i) && i <= lastBoundIdx) continue;
       const track = aligned[i];
-      orderedVoices.push(track.overflowOrder !== undefined ? overflow[nextOverflow++] : track);
+      if (track.overflowOrder !== undefined) {
+        const next = overflow[nextOverflow++];
+        orderedVoices.push(movedOverflow.has(i) && hasTrailingStandalone
+          ? { ...next, packBeforeNextClip: true }
+          : next);
+      } else {
+        orderedVoices.push(track);
+      }
     }
   }
 

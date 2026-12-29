@@ -1822,11 +1822,12 @@ export async function createServer(
           });
         }
         signal?.throwIfAborted();
-        const orderedAudios = orderStitchAudioTracks(rawAudios).map(({ path: p, role, clipIndex, preferredClipIndex, fitBeforeClipIndex, volume }): StitchAudioInput => ({
+        const orderedAudios = orderStitchAudioTracks(rawAudios).map(({ path: p, role, clipIndex, preferredClipIndex, fitBeforeClipIndex, packBeforeNextClip, volume }): StitchAudioInput => ({
           path: p, role, volume,
           ...(clipIndex !== undefined ? { clipIndex } : {}),
           ...(preferredClipIndex !== undefined ? { preferredClipIndex } : {}),
           ...(fitBeforeClipIndex !== undefined ? { fitBeforeClipIndex } : {}),
+          ...(packBeforeNextClip ? { packBeforeNextClip } : {}),
         }));
         absAudios = await ffmpegMedia.alignSequentialAudioTracks(absClips, orderedAudios, signal);
       }

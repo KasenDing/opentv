@@ -70,6 +70,7 @@ export interface StitchAudioInput {
   clipIndex?: number;
   preferredClipIndex?: number;
   fitBeforeClipIndex?: number;
+  packBeforeNextClip?: boolean;
   volume?: number;
   loop?: boolean;
   trimStartSec?: number;
@@ -1013,15 +1014,10 @@ export async function alignSequentialAudioTracks(
     }
 
     if (track.role === 'sfx') {
-      const mappedStart =
-        track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined;
-      const startSec = mappedStart ?? clipStartTimes[sfxIdx] ?? nextVoiceoverSec;
+      const startSec = (track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined)
+        ?? clipStartTimes[sfxIdx] ?? nextVoiceoverSec;
       sfxIdx = track.clipIndex !== undefined ? Math.max(sfxIdx, track.clipIndex + 1) : sfxIdx + 1;
-      aligned.push({
-        ...track,
-        startSec: Number(startSec.toFixed(3)),
-        volume: track.volume ?? 0.8,
-      });
+      aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 0.8 });
       continue;
     }
 
@@ -1039,11 +1035,13 @@ export async function alignSequentialAudioTracks(
         clipIdx = track.preferredClipIndex;
       }
     }
-    const slotStart = (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined)
-      ?? clipStartTimes[voiceoverIdx] ?? nextVoiceoverSec;
+    const nextClip = clipStartTimes[voiceoverIdx];
+    const pack = clipIdx === undefined && track.packBeforeNextClip
+      && nextClip !== undefined && nextVoiceoverSec + step <= nextClip + 1e-6;
+    const slotStart = pack ? nextVoiceoverSec : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
     const startSec = Math.max(nextVoiceoverSec, slotStart);
     nextVoiceoverSec = startSec + step;
-    voiceoverIdx = clipIdx !== undefined ? Math.max(voiceoverIdx, clipIdx + 1) : voiceoverIdx + 1;
+    if (!pack) voiceoverIdx = clipIdx !== undefined ? Math.max(voiceoverIdx, clipIdx + 1) : voiceoverIdx + 1;
     aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 1.0 });
   }
 

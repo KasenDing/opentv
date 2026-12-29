@@ -203,7 +203,22 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
     { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
     { id: 'Y', role: 'voiceover' as const },
   ]);
-  assert.deepEqual(trailingNarration.map(e => e.id), ['A', 'B', 'X', 'Y']);
+  assert.deepEqual(
+    trailingNarration.map(e => [e.id, e.packBeforeNextClip]),
+    [['A', undefined], ['B', undefined], ['X', undefined], ['Y', undefined]],
+  );
+
+  // Deferred overflow ahead of trailing standalone narration may pack before the next clip cut when it fits.
+  const deferredWithTrailing = orderStitchAudioTracks([
+    { id: 'B', role: 'voiceover' as const, clipIndex: 1 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'Y', role: 'voiceover' as const },
+  ]);
+  assert.deepEqual(
+    deferredWithTrailing.map(e => [e.id, e.packBeforeNextClip]),
+    [['A', undefined], ['B', undefined], ['X', true], ['Y', undefined]],
+  );
 
   // Multiple trailing overflows sort in script order within their own slots without crossing standalone narration.
   const mixedTrailing = orderStitchAudioTracks([
@@ -661,4 +676,40 @@ test('leading standalone narration preserves bound dialogue and trailing overflo
   assert.equal(audible(pcm, 1), 'Y', 'tight gap Y audible through 1 s');
   assert.equal(audible(pcm, 2.5), 'B', 'tight gap B stays at 2.5 s');
   assert.equal(audible(pcm, 3), 'X', 'tight gap X remains audible at 3 s');
+});
+
+test('deferred overflow uses available time after bound dialogue so trailing narration stays audible', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 2], ['2', 2], ['3', 1]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 1.1));
+  timedMedia.X = { ...media.X, durationSec: 1.1 };
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'BXAY' };
+    const { doc, body } = stitchCase({
+      id: `deferred-overflow-trailing-narration-${mode}`,
+      shots: 'A1 B2 C- X-',
+      silent: 'C',
+      clips: '123',
+      voices: 'BXAY',
+      ...modeField,
+      sub: 'A/B/C',
+      voice: 'A/B~X/Y',
+    }, canvas, timedMedia);
+    const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+    const label = `${mode} (B,X,A,Y)`;
+    assert.equal([cues.get(0) ?? '-', cues.get(2) ?? '-', cues.get(4) ?? '-'].join('/'), 'A/B/C', label + ' captions');
+    assert.equal(audible(pcm, 0), 'A', label + ' A at 0 s');
+    assert.equal(audible(pcm, 2), 'B', label + ' B at 2 s');
+    assert.equal(audible(pcm, 2.5), 'X', label + ' X starts at 2.5 s');
+    assert.equal(audible(pcm, 3.3), 'X', label + ' X audible through 3.3 s');
+    assert.equal(audible(pcm, 4), 'Y', label + ' Y remains audible at 4 s');
+  }
 });
