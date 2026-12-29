@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -41,6 +40,7 @@ import {
   readSqliteDeleteHeader,
   resolveAccessFromStat,
   resolveAccessFromTargetStats,
+  resolveTempLockRoot,
   rmdirIfEmpty,
   sameFile,
   shortStageName,
@@ -145,13 +145,14 @@ function createCommittedHolderDb(holderPath: string, token: string): DatabaseSyn
 async function tryCreateNewDirLock(
   lockDir: string,
   accessPolicy: LockAccessPolicy,
-): Promise<{ status: 'acquired'; lock: HeldLock } | { status: 'exists' | 'retry' }> {
+): Promise<{ status: 'acquired'; lock: HeldLock } | { status: 'exists' | 'busy' | 'retry' }> {
   const token = randomUUID();
   const stageDir = path.join(path.dirname(lockDir), shortStageName(token));
   await mkdir(stageDir, { mode: 0o700 });
 
   const stageHolderPath = assertContainedPath(stageDir, path.join(stageDir, 'holder.db'));
-  if (exceedsSqlitePathLimit(stageHolderPath)) {
+  const publishedHolderPath = assertContainedPath(lockDir, path.join(lockDir, 'holder.db'));
+  if (exceedsSqlitePathLimit(stageHolderPath) || exceedsSqlitePathLimit(publishedHolderPath)) {
     return tryCreateExternalDirLock(lockDir, stageDir, token, accessPolicy, createCommittedHolderDb);
   }
 
@@ -342,7 +343,9 @@ async function tryCleanVerifiedInitDb(
     if (status === 'opentv' && !isOpenTvHolderDb(probe.db)) return 'retry';
     if (process.platform !== 'win32') {
       await unlinkInDir(lockDir, entry);
-      if (journalStatus === 'sqlite-hot-journal') await unlinkInDir(lockDir, journalName);
+      if (journalStatus === 'sqlite-hot-journal' || journalStatus === 'sqlite-zeroed-journal') {
+        await unlinkInDir(lockDir, journalName);
+      }
       await rmdirIfEmpty(lockDir);
       return 'cleaned';
     }
@@ -351,7 +354,9 @@ async function tryCleanVerifiedInitDb(
   }
   if (sameFile(before, await existingStat(initPath))) {
     await bestEffort(() => unlinkInDir(lockDir, entry));
-    if (journalStatus === 'sqlite-hot-journal') await bestEffort(() => unlinkInDir(lockDir, journalName));
+    if (journalStatus === 'sqlite-hot-journal' || journalStatus === 'sqlite-zeroed-journal') {
+      await bestEffort(() => unlinkInDir(lockDir, journalName));
+    }
     await bestEffort(() => rmdirIfEmpty(lockDir));
   }
   return 'cleaned';
@@ -426,8 +431,9 @@ async function inspectExistingDirLock(lockDir: string, accessPolicy: LockAccessP
   if (substantiveEntries.includes('owner.json')) {
     const owner = await readOwnerFile(ownerPath);
     if (typeof owner === 'object' && 'blocked' in owner) return { status: 'blocked', error: owner.blocked };
-    if (owner !== 'missing' && owner !== 'foreign' && owner.holder && isValidExternalHolderPath(owner.holder, info)) {
-      return inspectExternalDirLock(lockDir, info, { ...owner, holder: owner.holder }, accessPolicy);
+    const parentDirStat = await existingStat(path.dirname(lockDir));
+    if (owner !== 'missing' && owner !== 'foreign' && owner.holder && isValidExternalHolderPath(owner.holder, info, parentDirStat)) {
+      return inspectExternalDirLock(lockDir, info, { ...owner, holder: owner.holder }, accessPolicy, createCommittedHolderDb);
     }
     if (substantiveEntries.length === 1) {
       if (owner === 'missing') return { status: 'retry' };
@@ -481,7 +487,7 @@ async function acquirePrimaryLock(target: LockTarget, deadline: number): Promise
 
 async function collectLockTargets(dirs: Set<string>, targets: string[]): Promise<LockTarget[]> {
   const byPrimary = new Map<string, LockTarget>();
-  const tempRoot = tmpdir();
+  const { root: tempRoot, error: tempRootError } = await resolveTempLockRoot(false);
   const add = (parentDir: string, baseName: string, accessPolicy: LockAccessPolicy) => {
     const primaryPath = path.join(parentDir, baseName);
     if (!byPrimary.has(primaryPath)) byPrimary.set(primaryPath, { primaryPath, access: accessPolicy });
@@ -512,13 +518,22 @@ async function collectLockTargets(dirs: Set<string>, targets: string[]): Promise
           }),
         );
 
-    add(tempRoot, `.opentv-media-${dirInfo.dev}-${dirInfo.ino}.lock`, dirAccess);
+    if (tempRoot) {
+      add(tempRoot, `.opentv-media-${dirInfo.dev}-${dirInfo.ino}.lock`, dirAccess);
+    } else if (!writableDir) {
+      // Non-writable destination directories cannot host a directory-local lock;
+      // refuse uncoordinated writes when no temporary lock root is usable.
+      throw tempRootError ?? Object.assign(new Error('Temporary lock directory is unavailable.'), { code: 'ENOENT' });
+    }
     if (writableDir) add(dir, '.opentv-media.lock', dirAccess);
   }
 
   // Hard links can expose the same writable file in independent directories.
   for (const [, info] of targetStats) {
     if (info.isFile() && info.nlink > 1) {
+      if (!tempRoot) {
+        throw tempRootError ?? Object.assign(new Error('Temporary lock directory is unavailable.'), { code: 'ENOENT' });
+      }
       add(tempRoot, `.opentv-media-${info.dev}-${info.ino}.lock`, resolveAccessFromStat(info));
     }
   }

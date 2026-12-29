@@ -5,6 +5,7 @@ import path from 'node:path';
 import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, stat as statDirectory, writeFile } from '../projects/project-files.ts';
 import { assertActiveLibrary } from '../projects/library-scope.ts';
 import { renameWithRetry } from '../rename-with-retry.ts';
+import { MediaLockConflictError } from './local-media-lock-fs.ts';
 import { withMediaSaveLocks } from './local-media-locks.ts';
 import type { MediaGenerationResult } from './store.ts';
 
@@ -18,7 +19,7 @@ export class LocalMediaSaveError extends Error {
   readonly #save: Save;
 
   constructor(cause: unknown, save: Save) {
-    super(cause instanceof RollbackError ? cause.message :
+    super(cause instanceof RollbackError || cause instanceof MediaLockConflictError ? cause.message :
       'Could not save local media. Check the destination and retry saving.', { cause });
     this.code = ((cause instanceof RollbackError ? cause.cause : cause) as NodeJS.ErrnoException)?.code;
     this.#save = save;

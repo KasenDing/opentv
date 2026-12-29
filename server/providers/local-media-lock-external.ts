@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { lstat, mkdir, rename } from '../projects/project-files.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { lstat, mkdir, readdir, rename, rmdir } from '../projects/project-files.ts';
 import {
   applyLockAccess,
   assertContainedPath,
@@ -15,14 +16,16 @@ import {
   hasUnexpectedEntries,
   inspectHolderReadOnly,
   inspectJournalFile,
+  isNotFound,
   isOpenTvHolderDb,
   isProcessDead,
   isSqliteBusy,
   OWNER_TABLE,
   readOpenTvHolderRow,
+  readOwnerFile,
+  resolveTempLockRoot,
   rmdirIfEmpty,
   sameFile,
-  shortHolderRoot,
   shortStageName,
   tryExclusiveSqliteNoCreate,
   unlinkInDir,
@@ -56,6 +59,48 @@ export async function cleanupStageDir(stageDir: string, db?: DatabaseSync) {
   await bestEffort(() => rmdirIfEmpty(stageDir));
 }
 
+async function cleanupHolderDirAfterClose(holderDir: string, holderStat: Stats) {
+  const holderPath = assertContainedPath(holderDir, path.join(holderDir, 'holder.db'));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (await hasUnexpectedEntries(holderDir, HOLDER_ALLOWED_ENTRIES)) return;
+    if (!sameFile(holderStat, await existingStat(holderPath))) return;
+    try {
+      await unlinkInDir(holderDir, 'holder.db');
+      await rmdirIfEmpty(holderDir);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (isNotFound(error)) return;
+      if (['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(code ?? '')) {
+        if (attempt < 9) {
+          await delay(15);
+          continue;
+        }
+        return;
+      }
+      throw error;
+    }
+  }
+}
+
+async function releaseHolderOnly(holderDir: string, db: DatabaseSync, holderStat: Stats) {
+  const holderPath = assertContainedPath(holderDir, path.join(holderDir, 'holder.db'));
+  if (process.platform !== 'win32') {
+    try {
+      if (!sameFile(holderStat, await existingStat(holderPath))) return;
+      if (!(await hasUnexpectedEntries(holderDir, HOLDER_ALLOWED_ENTRIES)) && (await canRemoveLockDir(holderDir))) {
+        await unlinkInDir(holderDir, 'holder.db');
+        await rmdirIfEmpty(holderDir);
+      }
+    } finally {
+      closeDb(db);
+    }
+    return;
+  }
+  closeDb(db);
+  await cleanupHolderDirAfterClose(holderDir, holderStat);
+}
+
 async function releaseExternalDirLock(
   lockDir: string,
   lockDirStat: Stats,
@@ -65,6 +110,7 @@ async function releaseExternalDirLock(
   holderStat: Stats,
 ) {
   const holderPath = assertContainedPath(holderDir, path.join(holderDir, 'holder.db'));
+  let removeHolderAfterClose = false;
 
   try {
     if (!sameFile(holderStat, await existingStat(holderPath))) return;
@@ -81,57 +127,111 @@ async function releaseExternalDirLock(
       if (await hasUnexpectedEntries(lockDir, EMPTY_ALLOWED_ENTRIES)) return;
       await rmdirIfEmpty(lockDir);
     }
-    if (!(await hasUnexpectedEntries(holderDir, HOLDER_ALLOWED_ENTRIES)) && (await canRemoveLockDir(holderDir))) {
-      await unlinkInDir(holderDir, 'holder.db');
-      await rmdirIfEmpty(holderDir);
+    if (process.platform !== 'win32') {
+      if (!(await hasUnexpectedEntries(holderDir, HOLDER_ALLOWED_ENTRIES)) && (await canRemoveLockDir(holderDir))) {
+        await unlinkInDir(holderDir, 'holder.db');
+        await rmdirIfEmpty(holderDir);
+      }
+    } else {
+      removeHolderAfterClose = true;
     }
   } finally {
     closeDb(db);
   }
+  if (removeHolderAfterClose) {
+    await cleanupHolderDirAfterClose(holderDir, holderStat);
+  }
 }
 
 async function acquireShortExternalHolder(
-  stageStat: Stats,
+  parentDirStat: Stats,
   token: string,
   accessPolicy: LockAccessPolicy,
   createCommittedHolderDb: (holderPath: string, token: string) => DatabaseSync,
-): Promise<{ status: 'ok'; holderDir: string; holderPath: string; db: DatabaseSync; holderStat: Stats } | { status: 'retry' }> {
-  const holderDir = path.join(shortHolderRoot(), externalHolderDirName(stageStat));
+): Promise<{ status: 'ok'; holderDir: string; holderPath: string; db: DatabaseSync; holderStat: Stats } | { status: 'busy' | 'retry' }> {
+  const { root, error: rootError } = await resolveTempLockRoot(true);
+  if (!root) throw rootError ?? Object.assign(new Error('Temporary lock directory is unavailable.'), { code: 'ENOENT' });
+
+  const holderDir = path.join(root, externalHolderDirName(parentDirStat));
   const holderPath = assertContainedPath(holderDir, path.join(holderDir, 'holder.db'));
-  const holderStage = path.join(shortHolderRoot(), shortStageName(randomUUID()));
+  const holderStage = path.join(root, shortStageName(randomUUID()));
   const holderStageDb = assertContainedPath(holderStage, path.join(holderStage, 'holder.db'));
 
   await mkdir(holderStage, { mode: 0o700 });
   let db: DatabaseSync | undefined;
+  let published = false;
   try {
     db = createCommittedHolderDb(holderStageDb, token);
-    db.exec('BEGIN EXCLUSIVE');
-    await applyLockAccess(holderStageDb, accessPolicy, false);
-    await applyLockAccess(holderStage, accessPolicy, true);
-    try {
-      await rename(holderStage, holderDir);
-      const holderStat = await lstat(holderPath);
-      const activeDb = db;
+    if (process.platform !== 'win32') {
+      db.exec('BEGIN EXCLUSIVE');
+      await applyLockAccess(holderStageDb, accessPolicy, false);
+      await applyLockAccess(holderStage, accessPolicy, true);
+      try {
+        await rename(holderStage, holderDir);
+        published = true;
+      } catch (error) {
+        if (!isRenameCollision(error) || !(await existingStat(holderDir))) throw error;
+      }
+      if (published) {
+        const holderStat = await lstat(holderPath);
+        const activeDb = db;
+        db = undefined;
+        return { status: 'ok', holderDir, holderPath, db: activeDb, holderStat };
+      }
+    } else {
+      db.close();
       db = undefined;
-      return { status: 'ok', holderDir, holderPath, db: activeDb, holderStat };
-    } catch (error) {
-      if (!isRenameCollision(error) || !(await existingStat(holderDir))) throw error;
+      try {
+        await rename(holderStage, holderDir);
+        published = true;
+      } catch (error) {
+        if (!isRenameCollision(error) || !(await existingStat(holderDir))) throw error;
+      }
+      if (published) {
+        const opened = tryExclusiveSqliteNoCreate(holderPath);
+        if (!opened.ok) return opened.busy ? { status: 'busy' } : { status: 'retry' };
+        db = opened.db;
+        if (readOpenTvHolderRow(db)?.token !== token) {
+          closeDb(db);
+          db = undefined;
+          return { status: 'retry' };
+        }
+        const holderStat = await lstat(holderPath);
+        const activeDb = db;
+        db = undefined;
+        return { status: 'ok', holderDir, holderPath, db: activeDb, holderStat };
+      }
     }
   } catch (error) {
-    await cleanupStageDir(holderStage, db);
+    if (!published) await cleanupStageDir(holderStage, db);
+    else if (db) closeDb(db);
     throw error;
   }
   await cleanupStageDir(holderStage, db);
 
-  // Recycled inode left a stale external holder dir; recover only if verified OpenTV.
+  // Existing holderDir for this parentDirStat: wait if live, clean if empty, or take over if stale OpenTV.
   const existing = await inspectHolderReadOnly(holderPath);
+  if (existing === 'busy') return { status: 'busy' };
+  if (existing === 'missing') {
+    await bestEffort(async () => {
+      const entries = await readdir(holderDir);
+      if (entries.length === 0) await rmdir(holderDir);
+    });
+    return { status: 'retry' };
+  }
   if (existing !== 'opentv') return { status: 'retry' };
+
   const journal = await inspectJournalFile(`${holderPath}-journal`);
   if (journal === 'foreign' || typeof journal === 'object') return { status: 'retry' };
   const probe = tryExclusiveSqliteNoCreate(holderPath);
-  if (!probe.ok) return { status: 'retry' };
+  if (!probe.ok) return probe.busy ? { status: 'busy' } : { status: 'retry' };
   try {
-    if (!isOpenTvHolderDb(probe.db) || (await inspectJournalFile(`${holderPath}-journal`)) !== 'missing') {
+    if (!isOpenTvHolderDb(probe.db)) {
+      closeDb(probe.db);
+      return { status: 'retry' };
+    }
+    const journalNow = await inspectJournalFile(`${holderPath}-journal`);
+    if (journalNow === 'foreign' || typeof journalNow === 'object') {
       closeDb(probe.db);
       return { status: 'retry' };
     }
@@ -145,7 +245,7 @@ async function acquireShortExternalHolder(
     }
     return { status: 'ok', holderDir, holderPath, db: probe.db, holderStat };
   } catch {
-    // fail-open: retry acquisition if the recycled external holder raced or disappeared.
+    // fail-open: retry acquisition if the external holder raced or disappeared.
     closeDb(probe.db);
     return { status: 'retry' };
   }
@@ -157,12 +257,13 @@ export async function tryCreateExternalDirLock(
   token: string,
   accessPolicy: LockAccessPolicy,
   createCommittedHolderDb: (holderPath: string, token: string) => DatabaseSync,
-): Promise<{ status: 'acquired'; lock: ExternalHeldLock } | { status: 'exists' | 'retry' }> {
+): Promise<{ status: 'acquired'; lock: ExternalHeldLock } | { status: 'exists' | 'busy' | 'retry' }> {
   const stageStat = await lstat(stageDir);
-  const acquired = await acquireShortExternalHolder(stageStat, token, accessPolicy, createCommittedHolderDb);
-  if (acquired.status === 'retry') {
+  const parentDirStat = await lstat(path.dirname(lockDir));
+  const acquired = await acquireShortExternalHolder(parentDirStat, token, accessPolicy, createCommittedHolderDb);
+  if (acquired.status !== 'ok') {
     await cleanupStageDir(stageDir);
-    return { status: 'retry' };
+    return { status: acquired.status };
   }
   const { holderDir, holderPath, holderStat } = acquired;
   let db: DatabaseSync | undefined = acquired.db;
@@ -202,6 +303,7 @@ export async function inspectExternalDirLock(
   lockDirStat: Stats,
   owner: LockOwner & { holder: string },
   accessPolicy: LockAccessPolicy,
+  createCommittedHolderDb: (holderPath: string, token: string) => DatabaseSync,
 ): Promise<ExternalSlotOutcome> {
   const holderPath = owner.holder;
   const holderDir = path.dirname(holderPath);
@@ -214,13 +316,43 @@ export async function inspectExternalDirLock(
 
   if (status === 'missing') {
     if (!isProcessDead(owner.pid)) return { status: 'busy' };
-    // A dead verified OpenTV long-path owner whose temporary holder was removed
-    // (e.g. by OS temp cleanup) can be superseded cleanly if no unknown files exist.
     if (await hasUnexpectedEntries(lockDir, OWNER_ALLOWED_ENTRIES)) return { status: 'busy' };
-    if (!sameFile(lockDirStat, await existingStat(lockDir))) return { status: 'retry' };
-    await unlinkOwnOwnerFile(lockDir, owner.token);
-    await rmdirIfEmpty(lockDir);
-    return { status: 'retry' };
+
+    // Serialize missing-holder recovery across all writers (even across different
+    // TMPDIRs) by acquiring the destination directory's canonical external SQLite
+    // holder FIRST, re-verifying lockDir & owner.json, and adopting in place so a
+    // stalled cleaner can never unlink or rmdir a live replacement lock.
+    const parentDirStat = await lstat(path.dirname(lockDir));
+    const newToken = randomUUID();
+    const acquired = await acquireShortExternalHolder(parentDirStat, newToken, accessPolicy, createCommittedHolderDb);
+    if (acquired.status !== 'ok') return { status: acquired.status };
+
+    const { holderDir: nextHolderDir, holderPath: nextHolderPath, db, holderStat } = acquired;
+    try {
+      const currentLockStat = await existingStat(lockDir);
+      const currentOwner = await readOwnerFile(assertContainedPath(lockDir, path.join(lockDir, 'owner.json')));
+      const unexpected = await hasUnexpectedEntries(lockDir, OWNER_ALLOWED_ENTRIES);
+      if (
+        !sameFile(lockDirStat, currentLockStat) ||
+        unexpected ||
+        typeof currentOwner !== 'object' ||
+        !('token' in currentOwner) ||
+        currentOwner.token !== owner.token
+      ) {
+        await releaseHolderOnly(nextHolderDir, db, holderStat);
+        return { status: 'retry' };
+      }
+
+      await writeOwnerFile(lockDir, newToken, accessPolicy, nextHolderPath);
+      return {
+        status: 'acquired',
+        lock: { release: () => releaseExternalDirLock(lockDir, currentLockStat, nextHolderDir, db, newToken, holderStat) },
+      };
+    } catch (error) {
+      await bestEffort(() => releaseHolderOnly(nextHolderDir, db, holderStat));
+      if (!(await existingStat(lockDir))) return { status: 'retry' };
+      return { status: 'blocked', error };
+    }
   }
 
   const beforeHolder = await existingStat(holderPath);
@@ -239,7 +371,7 @@ export async function inspectExternalDirLock(
   try {
     const afterHolder = await existingStat(holderPath);
     const holderRow = readOpenTvHolderRow(probe.db);
-    // Allow takeover whenever holder.db is verified OpenTV for this exact (dev, ino),
+    // Allow takeover whenever holder.db is verified OpenTV for this destination,
     // even if a previous crash diverged holderRow.token from owner.json.
     if (!sameFile(beforeHolder, afterHolder) || !sameFile(lockDirStat, await existingStat(lockDir)) || !holderRow) {
       closeDb(probe.db);

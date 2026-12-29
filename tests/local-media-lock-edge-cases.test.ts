@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import fs, { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { withMediaSaveLocks } from '../server/providers/local-media-locks.ts';
-import { saveLocalMedia } from '../server/providers/local-media-save.ts';
+import { LocalMediaSaveError, saveLocalMedia } from '../server/providers/local-media-save.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
 import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
+
+const execFileAsync = promisify(execFile);
 
 function childEnv(customTmp?: string): NodeJS.ProcessEnv {
   const source = rawProcessEnv();
@@ -472,7 +477,7 @@ test('in-process competing wait on withMediaSaveLocks times out after 15s with E
   await holder;
 });
 
-test('long destination paths save and recover diverged or missing external holders on POSIX', async t => {
+test('long destination paths (463..4060 chars) leave no lock on fresh saves or interrupted retries on POSIX', async t => {
   if (process.platform === 'win32') {
     t.skip('POSIX long paths are tested on Linux/macOS');
     return;
@@ -480,50 +485,308 @@ test('long destination paths save and recover diverged or missing external holde
   const base = await realpath(await mkdtemp(join(tmpdir(), 'media long-path-')));
   t.after(() => rm(base, { recursive: true, force: true }));
 
-  const lengths = process.platform === 'linux' ? [519, 919, 3019, 4050] : [519];
+  const lengths = process.platform === 'linux' ? [463, 465, 467, 519, 919, 3019, 4050, 4060] : [463, 465, 467, 519];
   for (const targetLen of lengths) {
     let cur = base;
+    let step = 0;
     while (cur.length < targetLen) {
       const remaining = targetLen - cur.length - 1;
-      const segLen = Math.min(100, Math.max(8, remaining));
-      cur = join(cur, `p${targetLen}_${'x'.repeat(Math.max(1, segLen - String(targetLen).length - 2))}`);
+      const prefix = step === 0 ? `L${targetLen}_` : 'd';
+      const segLen = Math.min(100, remaining);
+      const seg = segLen <= prefix.length ? 'a'.repeat(Math.max(1, segLen)) : prefix + 'x'.repeat(segLen - prefix.length);
+      cur = join(cur, seg);
       await mkdir(cur, { recursive: true });
+      step++;
     }
+    assert.equal(cur.length, targetLen);
+    const lockDir = join(cur, '.opentv-media.lock');
     const shot = join(cur, 'shot.png');
-    const bytes = makeValidPng(targetLen % 250);
-    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes, mimeType: 'image/png' }] }, shot);
-    assert.deepEqual(await readFile(shot), bytes);
+    const bytes1 = makeValidPng(targetLen % 250);
+    const bytes2 = makeValidPng((targetLen + 1) % 250);
+
+    // 1. Fresh save succeeds and leaves NO active lock directory behind.
+    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes1, mimeType: 'image/png' }] }, shot);
+    assert.deepEqual(await readFile(shot), bytes1);
+    assert.equal(existsSync(lockDir), false, `fresh save at ${targetLen} chars left ${lockDir} behind`);
     assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock') || name.startsWith('.otv-')), false);
 
-    // Recover when external holder token diverged from owner.json, and when external holder was wiped.
+    // 2. Retry after interrupted save (abandoned external holder + owner.json) succeeds and leaves NO lock behind.
+    await mkdir(lockDir);
+    const dirStat = await lstat(cur);
+    const holderDir = join('/tmp', `.opentv-media-h-${dirStat.dev}-${dirStat.ino}.lock`);
+    t.after(() => rm(holderDir, { recursive: true, force: true }));
+    await mkdir(holderDir, { recursive: true });
+    const holderPath = join(holderDir, 'holder.db');
+    const abandonedToken = '11111111-1111-1111-1111-111111111111';
+    createOpenTvDb(holderPath, abandonedToken, 999_999_999);
+    await writeFile(
+      join(lockDir, 'owner.json'),
+      JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: abandonedToken, holder: holderPath }),
+    );
+    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes2, mimeType: 'image/png' }] }, shot);
+    assert.deepEqual(await readFile(shot), bytes2);
+    assert.equal(existsSync(lockDir), false, `interrupted retry at ${targetLen} chars left ${lockDir} behind`);
+    assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock') || name.startsWith('.otv-')), false);
+
+    // 3. Also test diverged token & missing external holder at 519 chars.
     if (targetLen === 519) {
-      const lockDir = join(cur, '.opentv-media.lock');
       await mkdir(lockDir);
-      const lockStat = await lstat(lockDir);
-      const holderDir = join(tmpdir(), `.opentv-media-h-${lockStat.dev}-${lockStat.ino}.lock`);
-      t.after(() => rm(holderDir, { recursive: true, force: true }));
       await mkdir(holderDir, { recursive: true });
-      const holderPath = join(holderDir, 'holder.db');
       createOpenTvDb(holderPath, '11111111-1111-1111-1111-111111111111', 999_999_999);
       await writeFile(
         join(lockDir, 'owner.json'),
         JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: '22222222-2222-2222-2222-222222222222', holder: holderPath }),
       );
-      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes, mimeType: 'image/png' }] }, shot);
-      assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock')), false);
+      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes1, mimeType: 'image/png' }] }, shot);
+      assert.equal(existsSync(lockDir), false);
 
-      // Missing external holder with dead PID in owner.json also recovers cleanly.
       await mkdir(lockDir);
       const lockStat2 = await lstat(lockDir);
-      const missingHolder = join(tmpdir(), `.opentv-media-h-${lockStat2.dev}-${lockStat2.ino}.lock`, 'holder.db');
+      const missingHolder = join('/tmp', `.opentv-media-h-${lockStat2.dev}-${lockStat2.ino}.lock`, 'holder.db');
       await writeFile(
         join(lockDir, 'owner.json'),
         JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: '33333333-3333-3333-3333-333333333333', holder: missingHolder }),
       );
-      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes, mimeType: 'image/png' }] }, shot);
-      assert.equal((await readdir(cur)).some(name => name.startsWith('.opentv-media.lock')), false);
+      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: bytes2, mimeType: 'image/png' }] }, shot);
+      assert.equal(existsSync(lockDir), false);
       await mkdir(lockDir);
       await rmdir(lockDir);
     }
   }
+});
+
+test('concurrent missing-holder recovery cannot remove a live replacement lock, mix outputs, or disturb rollback', async t => {
+  for (const failA of [false, true]) {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), `media missing-race-${failA ? 'rb' : 'ok'}-`)));
+    const tmpA = await realpath(await mkdtemp(join(tmpdir(), 'media missing-race-tmpA-')));
+    const tmpB = await realpath(await mkdtemp(join(tmpdir(), 'media missing-race-tmpB-')));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    t.after(() => rm(tmpA, { recursive: true, force: true }));
+    t.after(() => rm(tmpB, { recursive: true, force: true }));
+
+    const first = join(dir, 'take.png');
+    const second = join(dir, 'take-2.png');
+    const orig = [makeValidPng(400), makeValidPng(401)];
+    const batchA = [makeValidPng(402), makeValidPng(403)];
+    const batchB = [makeValidPng(404), makeValidPng(405)];
+    await writeFile(first, orig[0]);
+    await writeFile(second, orig[1]);
+    const inA1 = join(tmpA, 'a1');
+    const inA2 = join(tmpA, 'a2');
+    const inB1 = join(tmpB, 'b1');
+    const inB2 = join(tmpB, 'b2');
+    await Promise.all([writeFile(inA1, batchA[0]), writeFile(inA2, batchA[1]), writeFile(inB1, batchB[0]), writeFile(inB2, batchB[1])]);
+
+    // Pre-create an abandoned lock dir whose external holder directory does NOT exist.
+    const lockDir = join(dir, '.opentv-media.lock');
+    await mkdir(lockDir);
+    const lockStat = await lstat(lockDir);
+    const ownerPath = join(lockDir, 'owner.json');
+    const missingHolder = join(tmpA, `.opentv-media-h-${lockStat.dev}-${lockStat.ino}.lock`, 'holder.db');
+    await writeFile(
+      ownerPath,
+      JSON.stringify({ kind: 'opentv-media-lock', version: 1, pid: 999_999_999, token: '99999999-9999-9999-9999-999999999999', holder: missingHolder }),
+    );
+
+    // Process B observes the dead owner.json and pauses BEFORE entering missing-holder recovery.
+    const pausedBScript = `
+      import fs, { readFile } from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+
+      const [target, ownerPath, f1, f2] = process.argv.slice(1);
+      let paused = false;
+      const realOpen = fs.open;
+      fs.open = async (p, ...rest) => {
+        const handle = await realOpen(p, ...rest);
+        if (!paused && String(p) === ownerPath) {
+          paused = true;
+          const realClose = handle.close.bind(handle);
+          handle.close = async () => {
+            await realClose();
+            process.send?.('observed');
+            await new Promise(resolve => process.once('message', () => resolve()));
+          };
+        }
+        return handle;
+      };
+      syncBuiltinESMExports();
+      const { saveLocalMedia } = await import('./server/providers/local-media-save.ts');
+      const outputs = [
+        { buffer: await readFile(f1), mimeType: 'image/png' },
+        { buffer: await readFile(f2), mimeType: 'image/png' },
+      ];
+      await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs }, target);
+      process.disconnect?.();
+    `;
+
+    // Process A wins missing-holder recovery, writes A1, and pauses before A2 (or fails A2 with EIO).
+    const pausedAScript = `
+      import fs, { readFile } from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+      const [target, secondTarget, f1, f2, shouldFail] = process.argv.slice(1);
+      const outputs = [
+        { buffer: await readFile(f1), mimeType: 'image/png' },
+        { buffer: await readFile(f2), mimeType: 'image/png' },
+      ];
+      const sample = await fs.open(secondTarget, 'r');
+      const proto = Object.getPrototypeOf(sample);
+      await sample.close();
+      const { write } = proto;
+      let paused = false;
+      proto.write = async function(data, ...rest) {
+        if (!paused && data.equals(outputs[1].buffer)) {
+          paused = true;
+          process.send?.('a-live');
+          await new Promise(resolve => process.once('message', () => resolve()));
+          if (shouldFail === '1') throw Object.assign(new Error('disk error'), { code: 'EIO' });
+        }
+        return write.call(this, data, ...rest);
+      };
+      syncBuiltinESMExports();
+      try {
+        await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs }, target);
+        process.disconnect?.();
+        process.exit(shouldFail === '1' ? 2 : 0);
+      } catch (error) {
+        process.disconnect?.();
+        if (shouldFail === '1' && error && error.code === 'EIO') process.exit(0);
+        throw error;
+      }
+    `;
+
+    const childB = spawn(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', pausedBScript, first, ownerPath, inB1, inB2],
+      { env: childEnv(tmpB), stdio: ['ignore', 'ignore', 'pipe', 'ipc'] },
+    );
+    let stderrB = '';
+    childB.stderr?.on('data', chunk => { stderrB += String(chunk); });
+    let bDone = false;
+    const exitB = once(childB, 'exit').then(res => { bDone = true; return res; });
+    t.after(async () => {
+      if (childB.exitCode === null) childB.kill('SIGKILL');
+      await exitB;
+    });
+    const msgB = await Promise.race([
+      once(childB, 'message').then(([m]) => m),
+      exitB.then(([c]) => `exitB:${c}:${stderrB}`),
+    ]);
+    assert.equal(msgB, 'observed');
+
+    // Start Process A while B is paused; wait until A publishes its live replacement lock and writes A1.
+    const childA = spawn(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', pausedAScript, first, second, inA1, inA2, failA ? '1' : '0'],
+      { env: childEnv(tmpA), stdio: ['ignore', 'ignore', 'pipe', 'ipc'] },
+    );
+    let stderrA = '';
+    childA.stderr?.on('data', chunk => { stderrA += String(chunk); });
+    const exitA = once(childA, 'exit');
+    t.after(async () => {
+      if (childA.exitCode === null) childA.kill('SIGKILL');
+      await exitA;
+    });
+    const msgA = await Promise.race([
+      once(childA, 'message').then(([m]) => m),
+      exitA.then(([c]) => `exitA:${c}:${stderrA}`),
+    ]);
+    assert.equal(msgA, 'a-live');
+
+    // Resume B while A still holds the live replacement lock!
+    childB.send('resume');
+    await delay(600);
+    assert.equal(bDone, false, 'process B bypassed or removed A\'s live replacement lock');
+    assert.equal(existsSync(lockDir), true, 'process B removed A\'s live replacement lock directory');
+    assert.deepEqual(await readFile(first), batchA[0], 'process B overwrote A\'s in-flight file 1');
+    assert.deepEqual(await readFile(second), orig[1], 'process B wrote file 2 while A held lock');
+
+    // Resume A (normal publish or forced rollback) and verify clean serialized completion.
+    childA.send('resume');
+    const [[codeA], [codeB]] = await Promise.all([exitA, exitB]);
+    assert.equal(codeA, 0, stderrA);
+    assert.equal(codeB, 0, stderrB);
+    assert.deepEqual(await readFile(first), batchB[0]);
+    assert.deepEqual(await readFile(second), batchB[1]);
+    assert.equal(existsSync(lockDir), false);
+  }
+});
+
+test('interrupted takeover zeroed-header 4616-byte SQLite journal recovers across two consecutive retries', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media zeroed-journal-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const lockDir = join(dir, '.opentv-media.lock');
+  await mkdir(lockDir);
+  const seed = join(dir, 'seed.db');
+  const token = 'abababab-abab-abab-abab-abababababab';
+  createOpenTvDb(seed, token, 999_999_999);
+
+  // Capture a genuine 4,616-byte SQLite rollback journal with a zeroed 8-byte header
+  // (as left when a replacement writer is killed immediately after SQLite ownership update).
+  const db = new DatabaseSync(seed);
+  try {
+    db.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE; UPDATE opentv_media_lock SET pid = 888888888;');
+    const zeroedJournal = await readFile(`${seed}-journal`);
+    assert.equal(zeroedJournal.length, 4616);
+    assert.equal(zeroedJournal.subarray(0, 8).equals(Buffer.alloc(8)), true);
+    await fs.copyFile(seed, join(lockDir, 'holder.db'));
+    await writeFile(join(lockDir, 'holder.db-journal'), zeroedJournal);
+    db.exec('ROLLBACK');
+  } finally {
+    db.close();
+  }
+  await rm(seed);
+
+  const shot = join(dir, 'shot.png');
+  const b1 = makeValidPng(411);
+  const b2 = makeValidPng(412);
+  await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b1, mimeType: 'image/png' }] }, shot);
+  await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: b2, mimeType: 'image/png' }] }, shot);
+  assert.deepEqual(await readFile(shot), b2);
+  assert.equal(existsSync(lockDir), false);
+});
+
+test('missing or regular-file TMPDIR still saves cleanly and foreign lock errors are actionable', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media bad-tmpdir-')));
+  const helperDir = await realpath(await mkdtemp(join(tmpdir(), 'media bad-tmpdir-in-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(helperDir, { recursive: true, force: true }));
+
+  const regularTmpFile = join(helperDir, 'not-a-dir');
+  await writeFile(regularTmpFile, 'regular file');
+  const missingTmpDir = join(helperDir, 'does-not-exist');
+
+  const runner = `
+    import { readFile } from 'node:fs/promises';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+    const [target, inputFile] = process.argv.slice(1);
+    await saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: await readFile(inputFile), mimeType: 'image/png' }] }, target);
+  `;
+
+  for (const [idx, badTmp] of [missingTmpDir, regularTmpFile].entries()) {
+    const bytes = makeValidPng(420 + idx);
+    const inFile = join(helperDir, `in-${idx}.png`);
+    await writeFile(inFile, bytes);
+    const out = join(dir, `shot-${idx}.png`);
+    await execFileAsync(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', runner, out, inFile],
+      { env: childEnv(badTmp) },
+    );
+    assert.deepEqual(await readFile(out), bytes);
+  }
+
+  // Actionable recovery message when an unrelated entry occupies .opentv-media.lock.
+  await writeFile(join(dir, '.opentv-media.lock'), 'unrelated');
+  let err: unknown;
+  await assert.rejects(
+    saveLocalMedia({ modelId: 'local', providerId: 'local', outputs: [{ buffer: makeValidPng(425), mimeType: 'image/png' }] }, join(dir, 'blocked.png'))
+      .catch(e => { err = e; throw e; }),
+    { code: 'EEXIST' },
+  );
+  assert.ok(err instanceof LocalMediaSaveError);
+  assert.match(err.message, /\.opentv-media\.lock/);
+  assert.match(err.message, /Move or rename/i);
 });

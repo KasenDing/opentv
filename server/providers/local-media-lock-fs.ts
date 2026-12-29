@@ -1,5 +1,5 @@
 import { constants, type Stats } from 'node:fs';
-import { chmod, chown } from 'node:fs/promises';
+import { access, chmod, chown } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,9 +16,11 @@ const SQLITE_BUSY = 5;
 const SQLITE_READONLY = 8;
 const SQLITE_READONLY_RECOVERY = 776;
 const SQLITE_POSIX_MAX_PATH = 500;
+const POSIX_SAFE_PATH_BYTES = 4090;
 const SHORT_LOCKDIR_THRESHOLD = 3950;
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
 const SQLITE_JOURNAL_MAGIC = Buffer.from('d9d505f920a163d7', 'hex');
+const ZERO_JOURNAL_MAGIC = Buffer.alloc(8);
 const MAX_OWNER_FILE_BYTES = 4096;
 const OPEN_READ_NOFOLLOW = process.platform === 'win32'
   ? constants.O_RDONLY
@@ -26,7 +28,15 @@ const OPEN_READ_NOFOLLOW = process.platform === 'win32'
 
 export type LockOwner = { token: string; pid: number; holder?: string };
 export type LockAccessPolicy = { dirMode: number; fileMode: number; gid?: number };
+export type JournalInspectResult = 'missing' | 'sqlite-hot-journal' | 'sqlite-zeroed-journal' | 'foreign' | { blocked: unknown };
 export type HolderInspectResult = 'opentv' | 'opentv-uncommitted' | 'foreign' | 'foreign-journal' | 'busy' | 'missing' | { blocked: unknown };
+
+export class MediaLockConflictError extends Error {
+  readonly code = 'EEXIST';
+  constructor(lockPath: string) {
+    super(`Could not save local media because an unrelated file or folder exists at ${path.basename(lockPath)}. Move or rename it, then retry saving.`);
+  }
+}
 
 const PRIVATE_ACCESS: LockAccessPolicy = { dirMode: 0o700, fileMode: 0o600 };
 
@@ -35,7 +45,7 @@ export function isValidUuid(value: unknown): value is string {
 }
 
 export function shortStageName(token: string): string {
-  return `.otv-${token.slice(0, 8)}`;
+  return `.otv-${token.slice(0, 6)}`;
 }
 
 export function sqliteUri(file: string, query: string): string {
@@ -46,22 +56,62 @@ export function exceedsSqlitePathLimit(filePath: string): boolean {
   return process.platform !== 'win32' && Buffer.byteLength(`${filePath}-journal`, 'utf8') >= SQLITE_POSIX_MAX_PATH;
 }
 
-export function shortHolderRoot(): string {
-  const root = tmpdir();
-  if (process.platform !== 'win32' && Buffer.byteLength(root, 'utf8') >= 380) return '/tmp';
-  return root;
+export function exceedsPosixPathBudget(filePath: string): boolean {
+  return process.platform !== 'win32' && Buffer.byteLength(filePath, 'utf8') >= POSIX_SAFE_PATH_BYTES;
 }
 
-export function externalHolderDirName(lockDirStat: Stats): string {
-  return `.opentv-media-h-${lockDirStat.dev}-${lockDirStat.ino}.lock`;
+async function isWritableDirectory(dir: string): Promise<boolean> {
+  const info = await existingStat(dir);
+  if (!info?.isDirectory()) return false;
+  try {
+    await access(dir, constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    // fail-open: inaccessible directory cannot host shared temp locks.
+    return false;
+  }
 }
 
-export function isValidExternalHolderPath(holderPath: string, lockDirStat: Stats): boolean {
+// Resolve a usable temporary root for inode and external SQLite locks. When
+// TMPDIR is missing or points to a regular file, fall back to /tmp on POSIX so
+// cross-process coordination stays intact instead of failing with ENOENT/ENOTDIR.
+export async function resolveTempLockRoot(preferSharedSystemTmp = false): Promise<{ root?: string; error?: unknown }> {
+  const configured = tmpdir();
+  if (preferSharedSystemTmp && process.platform !== 'win32' && (await isWritableDirectory('/tmp'))) {
+    return { root: '/tmp' };
+  }
+
+  let configuredError: unknown;
+  try {
+    const info = await lstat(configured);
+    if (!info.isDirectory()) {
+      configuredError = Object.assign(new Error(`Temporary path is not a directory: ${configured}`), { code: 'ENOTDIR' });
+    } else {
+      await access(configured, constants.W_OK | constants.X_OK);
+      if (process.platform === 'win32' || Buffer.byteLength(configured, 'utf8') < 380) {
+        return { root: configured };
+      }
+    }
+  } catch (error) {
+    configuredError = error;
+  }
+
+  if (process.platform !== 'win32' && (await isWritableDirectory('/tmp'))) {
+    return { root: '/tmp' };
+  }
+  return { root: undefined, error: configuredError };
+}
+
+export function externalHolderDirName(stat: Stats): string {
+  return `.opentv-media-h-${stat.dev}-${stat.ino}.lock`;
+}
+
+export function isValidExternalHolderPath(holderPath: string, lockDirStat: Stats, parentDirStat?: Stats): boolean {
   if (!path.isAbsolute(holderPath) || exceedsSqlitePathLimit(holderPath)) return false;
-  return (
-    path.basename(holderPath) === 'holder.db' &&
-    path.basename(path.dirname(holderPath)) === externalHolderDirName(lockDirStat)
-  );
+  if (path.basename(holderPath) !== 'holder.db') return false;
+  const dirName = path.basename(path.dirname(holderPath));
+  if (dirName === externalHolderDirName(lockDirStat)) return true;
+  return Boolean(parentDirStat && dirName === externalHolderDirName(parentDirStat));
 }
 
 export function assertContainedPath(dir: string, target: string): string {
@@ -81,10 +131,7 @@ export function busyError() {
 }
 
 export function foreignLockError(lockPath: string) {
-  return Object.assign(
-    new Error(`An unrelated file or directory occupies ${path.basename(lockPath)}. Move or remove it and retry saving.`),
-    { code: 'EEXIST' },
-  );
+  return new MediaLockConflictError(lockPath);
 }
 
 export function isSqliteBusy(error: unknown) {
@@ -254,7 +301,6 @@ async function readRegularPrefix(
   maxBytes: number,
   rejectLarger: boolean,
 ): Promise<Buffer | 'missing' | 'not-regular' | 'too-large' | { blocked: unknown }> {
-  // Use lstat first so dangling symlinks are never misclassified as missing files.
   const info = await existingStat(file);
   if (!info) return 'missing';
   if (!info.isFile()) return 'not-regular';
@@ -306,10 +352,9 @@ function isValidPowerOfTwo(value: number): boolean {
 }
 
 // Verify read-only with O_NOFOLLOW that a -journal file carries a genuine SQLite
-// rollback journal header before letting SQLite or cleanup touch it.
-export async function inspectJournalFile(
-  journalPath: string,
-): Promise<'missing' | 'sqlite-hot-journal' | 'foreign' | { blocked: unknown }> {
+// rollback journal header (either hot magic or sector-aligned zeroed commit
+// header with valid sectorSize/pageSize/dbSize) before letting SQLite touch it.
+export async function inspectJournalFile(journalPath: string): Promise<JournalInspectResult> {
   const info = await existingStat(journalPath);
   if (!info) return 'missing';
   if (!info.isFile()) return 'foreign';
@@ -318,7 +363,12 @@ export async function inspectJournalFile(
   if (header === 'missing') return 'missing';
   if (header === 'not-regular' || header === 'too-large') return 'foreign';
   if (!Buffer.isBuffer(header)) return header;
-  if (header.length < 28 || !header.subarray(0, 8).equals(SQLITE_JOURNAL_MAGIC)) return 'foreign';
+  if (header.length < 28) return 'foreign';
+
+  const magic = header.subarray(0, 8);
+  const isHotMagic = magic.equals(SQLITE_JOURNAL_MAGIC);
+  const isZeroMagic = magic.equals(ZERO_JOURNAL_MAGIC);
+  if (!isHotMagic && !isZeroMagic) return 'foreign';
 
   const pageCount = header.readInt32BE(8);
   const sectorSize = header.readUInt32BE(20);
@@ -326,7 +376,12 @@ export async function inspectJournalFile(
   if (pageCount < -1 || !isValidPowerOfTwo(sectorSize) || !isValidPowerOfTwo(pageSize) || info.size < sectorSize) {
     return 'foreign';
   }
-  return 'sqlite-hot-journal';
+  if (isHotMagic) return 'sqlite-hot-journal';
+
+  const dbSize = header.readUInt32BE(16);
+  const recordSize = 4 + pageSize + 4;
+  if (dbSize === 0 || (info.size - sectorSize) % recordSize !== 0) return 'foreign';
+  return 'sqlite-zeroed-journal';
 }
 
 // Inspect a verified SQLite hot-journal DB on a disposable temp copy so an
@@ -335,7 +390,9 @@ async function inspectHotJournalCopy(
   dbPath: string,
   journalPath: string,
 ): Promise<'opentv' | 'opentv-uncommitted' | 'foreign' | 'missing' | { blocked: unknown }> {
-  const probeDir = await mkdtemp(path.join(shortHolderRoot(), '.opentv-probe-'));
+  const { root } = await resolveTempLockRoot(false);
+  if (!root) return 'foreign';
+  const probeDir = await mkdtemp(path.join(root, '.opentv-probe-'));
   try {
     const probeDb = path.join(probeDir, 'probe.db');
     const probeJournal = `${probeDb}-journal`;
@@ -411,8 +468,8 @@ export async function inspectHolderReadOnly(holderPath: string): Promise<HolderI
     db?.close();
   }
 
-  // Even when read-only open succeeded (e.g. a 30-byte zero-filled foreign
-  // holder.db-journal), reject foreign journals before any RW open or UPDATE.
+  // Reject unrelated journals (such as 30-byte zero-filled files) before any RW
+  // open, while allowing genuine SQLite zeroed-header commit journals to recover.
   const journal = await inspectJournalFile(journalPath);
   if (journal === 'foreign') return 'foreign-journal';
   if (typeof journal === 'object') return journal;
@@ -435,7 +492,7 @@ export function tryExclusiveSqliteNoCreate(file: string): { ok: true; db: Databa
 
 function ownerTmpName(lockDir: string, pid: number, token: string): string {
   if (process.platform !== 'win32' && Buffer.byteLength(lockDir, 'utf8') >= SHORT_LOCKDIR_THRESHOLD) {
-    return `o.${token.slice(0, 8)}.t`;
+    return `.o${token.slice(0, 6)}`;
   }
   return `owner.${pid}.${token}.tmp`;
 }
@@ -508,24 +565,27 @@ export async function readOwnerFile(ownerPath: string): Promise<LockOwner | 'mis
 }
 
 // Only unlink a temp marker inside lockDir whose exact (pid, token) matches a
-// verified OpenTV holder UUID, with strict directory containment enforced.
+// verified OpenTV holder UUID, skipping candidate names that exceed PATH_MAX.
 export async function unlinkVerifiedOwnerTmp(lockDir: string, pid: number, token: string) {
   if (!isValidUuid(token) || !Number.isInteger(pid) || pid <= 0) return;
 
-  const fullName = `owner.${pid}.${token}.tmp`;
-  const fullPath = assertContainedPath(lockDir, path.join(lockDir, fullName));
-  const fullInfo = await existingStat(fullPath);
-  if (fullInfo?.isFile() && fullInfo.nlink === 1) {
-    await bestEffort(() => unlinkIfPresent(fullPath));
+  const fullPath = assertContainedPath(lockDir, path.join(lockDir, `owner.${pid}.${token}.tmp`));
+  if (!exceedsPosixPathBudget(fullPath)) {
+    const fullInfo = await existingStat(fullPath);
+    if (fullInfo?.isFile() && fullInfo.nlink === 1) {
+      await bestEffort(() => unlinkIfPresent(fullPath));
+    }
   }
 
-  const shortName = `o.${token.slice(0, 8)}.t`;
-  const shortPath = assertContainedPath(lockDir, path.join(lockDir, shortName));
-  const shortInfo = await existingStat(shortPath);
-  if (shortInfo?.isFile() && shortInfo.nlink === 1) {
-    const parsed = await readOwnerFile(shortPath);
-    if (typeof parsed === 'object' && 'token' in parsed && parsed.token === token && parsed.pid === pid) {
-      await bestEffort(() => unlinkIfPresent(shortPath));
+  for (const shortName of [`.o${token.slice(0, 6)}`, `o.${token.slice(0, 8)}.t`]) {
+    const shortPath = assertContainedPath(lockDir, path.join(lockDir, shortName));
+    if (exceedsPosixPathBudget(shortPath)) continue;
+    const shortInfo = await existingStat(shortPath);
+    if (shortInfo?.isFile() && shortInfo.nlink === 1) {
+      const parsed = await readOwnerFile(shortPath);
+      if (typeof parsed === 'object' && 'token' in parsed && parsed.token === token && parsed.pid === pid) {
+        await bestEffort(() => unlinkIfPresent(shortPath));
+      }
     }
   }
 }
