@@ -163,13 +163,32 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
   ]);
   assert.deepEqual(twoStandalone.map(e => [e.id, e.clipIndex]), [['Y1', undefined], ['Y2', undefined], ['B', 2], ['X', undefined]]);
 
-  // Standalone narration without room before a bound cut moves after it rather than displacing it.
+  // Standalone narration without room before a bound cut moves after it while keeping relative order with overflow.
   const noRoom = orderStitchAudioTracks([
     { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
     { id: 'Y', role: 'voiceover' as const },
     { id: 'B', role: 'voiceover' as const, clipIndex: 0 },
   ]);
-  assert.deepEqual(noRoom.map(e => [e.id, e.clipIndex]), [['B', 0], ['Y', undefined], ['X', undefined]]);
+  assert.deepEqual(noRoom.map(e => [e.id, e.clipIndex]), [['B', 0], ['X', undefined], ['Y', undefined]]);
+
+  // Trailing standalone narration preserves relative order with scripted overflow after the final bound shot.
+  const trailingNarration = orderStitchAudioTracks([
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 1 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y', role: 'voiceover' as const },
+  ]);
+  assert.deepEqual(trailingNarration.map(e => e.id), ['A', 'B', 'X', 'Y']);
+
+  // Multiple trailing overflows sort in script order within their own slots without crossing standalone narration.
+  const mixedTrailing = orderStitchAudioTracks([
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 1 },
+    { id: 'X2', role: 'voiceover' as const, overflowOrder: 1 },
+    { id: 'Y', role: 'voiceover' as const },
+    { id: 'X1', role: 'voiceover' as const, overflowOrder: 0 },
+  ]);
+  assert.deepEqual(mixedTrailing.map(e => e.id), ['A', 'B', 'X1', 'Y', 'X2']);
 
   // Without bound cuts, overflow keeps its place relative to standalone narration.
   const noBound = orderStitchAudioTracks([
@@ -502,5 +521,46 @@ test('deferring scripted overflow preserves standalone narration before a later 
       assert.equal(audible(pcm, 2), 'B', label + ' bound dialogue start at 2 s');
       assert.equal(audible(pcm, 2.5), bDuration === 1 ? 'B' : 'X', label + ' shot 3 tail');
     }
+  }
+});
+
+test('trailing standalone narration preserves scripted overflow order after the final bound shot', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'ABXY' };
+
+    // Two 1 s clips: A at 0 s, B at 1 s, scripted overflow X remains audible at 1.5 s ahead of trailing Y.
+    const twoClips = stitchCase({
+      id: `trailing-narration-2clips-${mode}`,
+      shots: 'A1 B2 X-',
+      clips: '12',
+      voices: 'ABXY',
+      ...modeField,
+      sub: 'A/B',
+      voice: 'A/B~X',
+    }, canvas, media);
+    assert.deepEqual(
+      await renderCase(server, twoClips.doc, twoClips.body, project.rootDir, '12'),
+      { sub: 'A/B', voice: 'A/B~X' },
+      `${mode} 2 clips (X at 1.5 s)`,
+    );
+
+    // Three 1 s clips (third silent): X plays at 2 s ahead of trailing standalone narration Y at 2.5 s.
+    const threeClips = stitchCase({
+      id: `trailing-narration-3clips-${mode}`,
+      shots: 'A1 B2 C- X-',
+      silent: 'C',
+      clips: '123',
+      voices: 'ABXY',
+      ...modeField,
+      sub: 'A/B/C',
+      voice: 'A/B/X~Y',
+    }, canvas, media);
+    assert.deepEqual(
+      await renderCase(server, threeClips.doc, threeClips.body, project.rootDir, '123'),
+      { sub: 'A/B/C', voice: 'A/B/X~Y' },
+      `${mode} 3 clips (X precedes Y)`,
+    );
   }
 });

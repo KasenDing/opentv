@@ -161,10 +161,11 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(trac
     const aligned = voices.map(track =>
       track.clipIndex !== undefined ? bound[nextBound++] : track);
     orderedVoices = [];
-    let pending: Array<{ track: T; naturalSlot: number }> = [];
+    const placed = new Set<number>();
+    let pending: Array<{ index: number; track: T; naturalSlot: number }> = [];
     let prevClip = -1;
     let gapOffset = 0;
-    for (const track of aligned) {
+    for (const [index, track] of aligned.entries()) {
       if (track.clipIndex !== undefined) {
         const slotStart = prevClip + 1;
         const slotEnd = track.clipIndex - 1;
@@ -175,20 +176,26 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(trac
           const maxSlot = slotEnd - (fitCount - 1 - i);
           const slot = Math.max(minSlot, Math.min(item.naturalSlot, maxSlot));
           orderedVoices.push(slot > minSlot ? { ...item.track, clipIndex: slot } : item.track);
+          placed.add(item.index);
           minSlot = slot + 1;
         }
         pending = pending.slice(fitCount);
         orderedVoices.push(track);
+        placed.add(index);
         prevClip = track.clipIndex;
         gapOffset = 0;
       } else {
         if (track.overflowOrder === undefined) {
-          pending.push({ track, naturalSlot: prevClip + 1 + gapOffset });
+          pending.push({ index, track, naturalSlot: prevClip + 1 + gapOffset });
         }
         gapOffset++;
       }
     }
-    orderedVoices.push(...pending.map(item => item.track), ...overflow);
+    let nextOverflow = 0;
+    for (const [index, track] of aligned.entries()) {
+      if (placed.has(index)) continue;
+      orderedVoices.push(track.overflowOrder !== undefined ? overflow[nextOverflow++] : track);
+    }
   }
 
   let nextVoice = 0;
