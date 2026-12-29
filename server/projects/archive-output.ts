@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readdir, stat } from 'node:fs/promises';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
-import type { CanvasDocument, MissingArchiveAsset } from '../../shared/types.ts';
+import { connectedImageAssets } from '../../shared/canvas-inputs.ts';
+import type { AssetRef, CanvasDocument, CanvasEdge, CanvasNode, MissingArchiveAsset } from '../../shared/types.ts';
 import { archiveFileTarget, isArchiveMetadata } from './archive-reader.ts';
 import type { ProjectStore } from './store.ts';
 
@@ -62,24 +63,77 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
   }
 }
 
+export interface EditSourceRef {
+  relativePath: string;
+  sourceProjectId?: string;
+}
+
+function firstImageInput(canvas: CanvasDocument, node: CanvasNode): AssetRef | undefined {
+  if (node.type !== 'image') return undefined;
+  const byId = new Map(canvas.nodes.map((item, index) => [item.id, { node: item, index }]));
+  const incoming = canvas.edges
+    .filter((edge) => edge.target === node.id)
+    .map((edge) => ({ edge, entry: byId.get(edge.source) }))
+    .filter((item): item is { edge: CanvasEdge; entry: { node: CanvasNode; index: number } } => Boolean(item.entry))
+    .sort((a, b) => a.entry.index - b.entry.index);
+  for (const { edge, entry } of incoming) {
+    const assets = connectedImageAssets(entry.node, node.type, edge.targetHandle?.trim() || undefined);
+    const first = assets?.find((ref) => ref.kind === 'image' && Boolean(ref.relativePath));
+    if (first) return first;
+  }
+  return node.data.inputAssets?.find((ref) => ref.kind === 'image' && Boolean(ref.relativePath));
+}
+
+export function captureFirstEditImages(canvas: CanvasDocument): Array<EditSourceRef | undefined> {
+  return canvas.nodes.map((node) => {
+    if (!node.data.imageMask && !node.data.imageExpand) return undefined;
+    const first = firstImageInput(canvas, node);
+    return first ? { relativePath: first.relativePath, sourceProjectId: first.sourceProjectId } : undefined;
+  });
+}
+
 export function rewriteCanvasEditSources(
   canvas: CanvasDocument,
-  projectId: string,
-  localSource: (value: string) => string,
-  sharedSource: (sourceProjectId: string, value: string) => string | undefined,
+  originalFirstImages: readonly (EditSourceRef | undefined)[],
 ): void {
-  for (const { data } of canvas.nodes) {
+  for (let index = 0; index < canvas.nodes.length; index++) {
+    const node = canvas.nodes[index];
+    const { data } = node;
+    const rawFirst = originalFirstImages[index];
+    const packagedFirst = data.imageMask || data.imageExpand ? firstImageInput(canvas, node) : undefined;
+
     const mask = data.imageMask;
     if (mask) {
-      const source = mask.sourceProjectId && mask.sourceProjectId !== projectId
-        ? sharedSource(mask.sourceProjectId, mask.source) ?? mask.source
-        : localSource(mask.source);
+      const matched = Boolean(
+        rawFirst &&
+        packagedFirst &&
+        !packagedFirst.sourceProjectId &&
+        mask.source === rawFirst.relativePath &&
+        mask.sourceProjectId === rawFirst.sourceProjectId,
+      );
+      let source = matched ? packagedFirst!.relativePath : mask.source;
+      // Clearing sourceProjectId or rewriting a padded input must never bind an obsolete mask.
+      if (!matched && packagedFirst && !packagedFirst.sourceProjectId && source === packagedFirst.relativePath) {
+        source = '';
+      }
       data.imageMask = { ...mask, source, sourceProjectId: undefined, route: '' };
     }
-    if (data.imageExpand) {
-      const source = localSource(data.imageExpand.source);
-      if (source !== data.imageExpand.source) {
-        data.imageExpand = { ...data.imageExpand, source };
+
+    const expand = data.imageExpand;
+    if (expand) {
+      const matched = Boolean(
+        rawFirst &&
+        packagedFirst &&
+        !rawFirst.sourceProjectId &&
+        !packagedFirst.sourceProjectId &&
+        expand.source === rawFirst.relativePath,
+      );
+      let source = matched ? packagedFirst!.relativePath : expand.source;
+      if (!matched && packagedFirst && !packagedFirst.sourceProjectId && source === packagedFirst.relativePath) {
+        source = '';
+      }
+      if (source !== expand.source) {
+        data.imageExpand = { ...expand, source };
       }
     }
   }
@@ -88,7 +142,6 @@ export function rewriteCanvasEditSources(
 export function lightweightAssets(store: ProjectStore, projectId: string) {
   const targets = new Map<string, string>();
   const originals = new Map<string, string>();
-  const rewrites = new Map<string, string>();
   const deferred = new Map<string, Array<(path: string) => void>>();
   const add: ArchiveAssetVisitor = (record, key) => {
     const value = record[key];
@@ -133,16 +186,9 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     }
     for (const [value, source] of sources) {
       const dest = targets.get(source)!;
-      if (dest !== value) {
-        rewrites.set(value, dest);
-        for (const update of deferred.get(value)!) update(dest);
-      }
+      if (dest !== value) for (const update of deferred.get(value)!) update(dest);
     }
     return targets;
-  }
-
-  function rewrittenPath(value: string) {
-    return rewrites.get(value) ?? value;
   }
 
   // Recovery should point to the file the user can restore.
@@ -151,7 +197,7 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     return relativePath ? { ...item, relativePath } : item;
   }
 
-  return { add, resolve, rewrittenPath, withSourcePath };
+  return { add, resolve, withSourcePath };
 }
 
 export const compression = { compression: 'DEFLATE', compressionOptions: { level: 6 } } as const;
