@@ -71,6 +71,7 @@ export interface StitchAudioInput {
   preferredClipIndex?: number;
   fitBeforeClipIndex?: number;
   packBeforeNextClip?: boolean;
+  packIfTruncated?: boolean;
   volume?: number;
   loop?: boolean;
   trimStartSec?: number;
@@ -959,13 +960,8 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
   }
 }
 
-export async function alignSequentialAudioTracks(
-  clips: StitchClipInput[],
-  tracks: StitchAudioInput[],
-  signal?: AbortSignal,
-): Promise<StitchAudioInput[]> {
+export async function alignSequentialAudioTracks(clips: StitchClipInput[], tracks: StitchAudioInput[], signal?: AbortSignal): Promise<StitchAudioInput[]> {
   if (tracks.length === 0) return [];
-
   const clipStartTimes: number[] = [];
   let cursor = 0;
   for (const clip of clips) {
@@ -973,46 +969,52 @@ export async function alignSequentialAudioTracks(
     clipStartTimes.push(Number(cursor.toFixed(3)));
     let dur = clip.durationSec;
     if (!dur || dur <= 0) {
-      const ext = path.extname(clip.path).toLowerCase();
-      if (IMAGE_EXTENSIONS.has(ext)) {
-        dur = 3;
-      } else {
-        try {
-          const probe = await probeMedia(clip.path, signal);
-          dur = probe.durationSec > 0 ? probe.durationSec : 5;
-        } catch {
-          dur = 5;
-        }
+      if (IMAGE_EXTENSIONS.has(path.extname(clip.path).toLowerCase())) dur = 3;
+      else {
+        try { const probe = await probeMedia(clip.path, signal); dur = probe.durationSec > 0 ? probe.durationSec : 5; }
+        catch { dur = 5; }
       }
     }
-    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
-      dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
-    }
+    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
     cursor += dur;
   }
-
+  const totalClipSec = cursor;
+  const voiceDurs = new Map<number, number>();
+  const voiceSteps = new Map<number, number>();
+  for (let i = 0; i < tracks.length; i++) {
+    const track = tracks[i];
+    if (track.startSec !== undefined || track.role === 'bgm' || track.role === 'sfx') continue;
+    signal?.throwIfAborted();
+    let audioDur = 3;
+    try { const probe = await probeMedia(track.path, signal); if (probe.durationSec > 0) audioDur = probe.durationSec; }
+    catch { /* Keep default duration fallback */ }
+    voiceDurs.set(i, audioDur);
+    voiceSteps.set(i, Math.max(0.5, audioDur));
+  }
+  const remainingSpeechSpan = (startIndex: number) => {
+    let span = 0;
+    let maxEnd = 0;
+    for (let j = startIndex; j < tracks.length; j++) {
+      const dur = voiceDurs.get(j);
+      if (dur === undefined) continue;
+      if (j > startIndex && tracks[j].clipIndex !== undefined) break;
+      maxEnd = Math.max(maxEnd, span + dur);
+      span += voiceSteps.get(j)!;
+    }
+    return maxEnd;
+  };
   let voiceoverIdx = 0;
   let nextVoiceoverSec = 0;
   let sfxIdx = 0;
   const aligned: StitchAudioInput[] = [];
-
-  for (const track of tracks) {
+  for (let i = 0; i < tracks.length; i++) {
+    const track = tracks[i];
     signal?.throwIfAborted();
-    if (track.startSec !== undefined) {
-      aligned.push(track);
-      continue;
-    }
-
+    if (track.startSec !== undefined) { aligned.push(track); continue; }
     if (track.role === 'bgm') {
-      aligned.push({
-        ...track,
-        startSec: 0,
-        volume: track.volume ?? 0.25,
-        loop: track.loop ?? true,
-      });
+      aligned.push({ ...track, startSec: 0, volume: track.volume ?? 0.25, loop: track.loop ?? true });
       continue;
     }
-
     if (track.role === 'sfx') {
       const startSec = (track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined)
         ?? clipStartTimes[sfxIdx] ?? nextVoiceoverSec;
@@ -1020,13 +1022,7 @@ export async function alignSequentialAudioTracks(
       aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 0.8 });
       continue;
     }
-
-    let audioDur = 3;
-    try {
-      const probe = await probeMedia(track.path, signal);
-      if (probe.durationSec > 0) audioDur = probe.durationSec;
-    } catch { /* Keep default duration fallback */ }
-    const step = Math.max(0.5, audioDur);
+    const step = voiceSteps.get(i)!;
     let clipIdx = track.clipIndex;
     if (clipIdx === undefined && track.preferredClipIndex !== undefined) {
       const pref = clipStartTimes[track.preferredClipIndex];
@@ -1036,14 +1032,17 @@ export async function alignSequentialAudioTracks(
       }
     }
     const nextClip = clipStartTimes[voiceoverIdx];
-    const pack = clipIdx === undefined && Boolean(track.packBeforeNextClip) && nextClip !== undefined;
+    let pack = clipIdx === undefined && Boolean(track.packBeforeNextClip) && nextClip !== undefined;
+    if (!pack && clipIdx === undefined && Boolean(track.packIfTruncated) && nextClip !== undefined
+      && nextClip + remainingSpeechSpan(i) > totalClipSec + 1e-6) {
+      pack = true;
+    }
     const slotStart = pack ? nextVoiceoverSec : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
     const startSec = Math.max(nextVoiceoverSec, slotStart);
     nextVoiceoverSec = startSec + step;
     if (!pack) voiceoverIdx = clipIdx !== undefined ? Math.max(voiceoverIdx, clipIdx + 1) : voiceoverIdx + 1;
     aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 1.0 });
   }
-
   return aligned;
 }
 

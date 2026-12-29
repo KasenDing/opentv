@@ -216,8 +216,50 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
     { id: 'Y', role: 'voiceover' as const, overflowOrder: 1 },
   ]);
   assert.deepEqual(
-    deferredNoStandalone.map(e => [e.id, e.packBeforeNextClip]),
-    [['A', undefined], ['X', true], ['Y', undefined]],
+    deferredNoStandalone.map(e => [e.id, e.packBeforeNextClip, e.packIfTruncated]),
+    [['A', undefined, undefined], ['X', true, true], ['Y', undefined, undefined]],
+  );
+
+  // Reordered overflows (including middle elements in 3-track reversals and bound-free lists) set packIfTruncated,
+  // while already-ordered overflows leave packIfTruncated unset.
+  const swappedTail = orderStitchAudioTracks([
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'Y', role: 'voiceover' as const, overflowOrder: 1 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+  ]);
+  assert.deepEqual(
+    swappedTail.map(e => [e.id, e.packBeforeNextClip, e.packIfTruncated]),
+    [['A', undefined, undefined], ['X', undefined, true], ['Y', undefined, true]],
+  );
+
+  const reversedThree = orderStitchAudioTracks([
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'Z', role: 'voiceover' as const, overflowOrder: 2 },
+    { id: 'Y', role: 'voiceover' as const, overflowOrder: 1 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+  ]);
+  assert.deepEqual(
+    reversedThree.map(e => [e.id, e.packIfTruncated]),
+    [['A', undefined], ['X', true], ['Y', true], ['Z', true]],
+  );
+
+  const alreadyOrdered = orderStitchAudioTracks([
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+    { id: 'Y', role: 'voiceover' as const, overflowOrder: 1 },
+  ]);
+  assert.deepEqual(
+    alreadyOrdered.map(e => [e.id, e.packBeforeNextClip, e.packIfTruncated]),
+    [['A', undefined, undefined], ['X', undefined, undefined], ['Y', undefined, undefined]],
+  );
+
+  const reversedNoBound = orderStitchAudioTracks([
+    { id: 'Y', role: 'voiceover' as const, overflowOrder: 1 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+  ]);
+  assert.deepEqual(
+    reversedNoBound.map(e => [e.id, e.packIfTruncated]),
+    [['X', true], ['Y', true]],
   );
 
   // Deferred overflow ahead of trailing standalone narration may pack before the next clip cut when it fits.
@@ -883,5 +925,103 @@ test('deferred overflow starts right after bound dialogue even without trailing 
     assert.equal(audible(axOut.pcm, 0.5), '', `${mode} A,X: gap before 3 s cut remains silent`);
     assert.equal(audible(axOut.pcm, 3), 'X', `${mode} A,X: non-moved X keeps 3 s slot`);
     assert.equal(audible(axOut.pcm, 3.25), 'X', `${mode} A,X: non-moved X tail`);
+  }
+});
+
+test('reordered overflow avoids truncation when waiting for the next cut while already-ordered overflow keeps its slot', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 3], ['2', 1]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', 0.5));
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 0.5));
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 2.5));
+  timedMedia.A = { ...media.A, durationSec: 0.5 };
+  timedMedia.X = { ...media.X, durationSec: 0.5 };
+  timedMedia.Y = { ...media.Y, durationSec: 2.5 };
+
+  // Reordered Y, A, X and A, Y, X: A plays 0..0.5 s, X plays 0.5..1 s, Y plays in full 1..3.5 s.
+  for (const voices of ['YAX', 'AYX'] as const) {
+    for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+      const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: voices };
+      const { doc, body } = stitchCase({
+        id: `reordered-overflow-no-truncate-${voices}-${mode}`,
+        shots: 'A1 B- X- Y-',
+        silent: 'B',
+        clips: '12',
+        voices,
+        ...modeField,
+        sub: 'A/B',
+        voice: 'A~X/Y',
+      }, canvas, timedMedia);
+      const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+      const label = `${mode} ${voices}`;
+      assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+      assert.equal(audible(pcm, 0.5), 'X', label + ': X at 0.5 s');
+      assert.equal(audible(pcm, 1), 'Y', label + ': Y starts at 1 s');
+      assert.equal(audible(pcm, 2.2), 'Y', label + ': Y mid audible');
+      assert.equal(audible(pcm, 3.3), 'Y', label + ': Y tail audible at 3.3 s');
+      assert.equal(audible(pcm, 3.7), '', label + ': silent after Y ends');
+    }
+  }
+
+  // Already-ordered A, X, Y retains its 3 s cut timing both when Y=2.5 s and when Y=0.5 s.
+  for (const yDur of [2.5, 0.5] as const) {
+    await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', yDur));
+    const orderedMedia = { ...timedMedia, Y: { ...media.Y, durationSec: yDur } };
+    for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+      const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'AXY' };
+      const { doc, body } = stitchCase({
+        id: `already-ordered-overflow-axy-${yDur}-${mode}`,
+        shots: 'A1 B- X- Y-',
+        silent: 'B',
+        clips: '12',
+        voices: 'AXY',
+        ...modeField,
+        sub: 'A/B',
+        voice: 'A/X~Y',
+      }, canvas, orderedMedia);
+      const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+      const label = `${mode} AXY (Y=${yDur}s)`;
+      assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+      assert.equal(audible(pcm, 0.5), '', label + ': silent at 0.5 s');
+      assert.equal(audible(pcm, 2.75), '', label + ': silent before 3 s cut');
+      assert.equal(audible(pcm, 3), 'X', label + ': X keeps 3 s cut');
+      assert.equal(audible(pcm, 3.5), 'Y', label + ': Y follows X at 3.5 s');
+    }
+  }
+
+  // Three reversed overflows A, C, Y, X (script order X, Y, C): middle overflow Y is also flagged and not truncated.
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 1.5));
+  await writeFile(path.join(project.rootDir, media.C.relativePath), tone('C', 1.2));
+  const threeRevMedia = {
+    ...timedMedia,
+    Y: { ...media.Y, durationSec: 1.5 },
+    C: { ...media.C, durationSec: 1.2 },
+  };
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'ACYX' };
+    const { doc, body } = stitchCase({
+      id: `three-reversed-overflows-${mode}`,
+      shots: 'A1 D- X- Y- C-',
+      silent: 'D',
+      clips: '12',
+      voices: 'ACYX',
+      ...modeField,
+      sub: 'A/D',
+      voice: 'A~X/C',
+    }, canvas, threeRevMedia);
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const label = `${mode} ACYX`;
+    assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+    assert.equal(audible(pcm, 0.5), 'X', label + ': X at 0.5 s');
+    assert.equal(audible(pcm, 1), 'Y', label + ': middle overflow Y starts at 1 s');
+    assert.equal(audible(pcm, 2.2), 'Y', label + ': middle overflow Y full through 2.2 s');
+    assert.equal(audible(pcm, 2.5), 'C', label + ': C starts at 2.5 s');
+    assert.equal(audible(pcm, 3.5), 'C', label + ': C full through 3.5 s');
   }
 });

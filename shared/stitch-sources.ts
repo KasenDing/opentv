@@ -135,16 +135,23 @@ export interface StitchOrderableAudioTrack {
   preferredClipIndex?: number;
   fitBeforeClipIndex?: number;
   packBeforeNextClip?: boolean;
+  packIfTruncated?: boolean;
 }
 
 // Sequential alignment advances a shared voice cursor. Sort bound shot dialogue by cut,
 // defer earlier scripted overflow after the final bound cut in script order, and keep
 // standalone narration, music and sound effects in place (recording a preferred slot when
-// deferring earlier overflow opens a gap before a later bound cut, and packing deferred
-// overflow after bound dialogue without consuming the next clip cut).
+// deferring earlier overflow opens a gap before a later bound cut, packing deferred
+// overflow after bound dialogue without consuming the next clip cut, and allowing
+// reordered overflow to pack when waiting for the next cut would truncate it).
 export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
   tracks: T[],
-): Array<T & { preferredClipIndex?: number; fitBeforeClipIndex?: number; packBeforeNextClip?: boolean }> {
+): Array<T & {
+  preferredClipIndex?: number;
+  fitBeforeClipIndex?: number;
+  packBeforeNextClip?: boolean;
+  packIfTruncated?: boolean;
+}> {
   const isVoice = (track: T) => track.role !== 'bgm' && track.role !== 'sfx';
   const voices = tracks.filter(isVoice);
   const bound = voices
@@ -166,14 +173,48 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
     }
   }
 
-  type OrderedTrack = T & { preferredClipIndex?: number; fitBeforeClipIndex?: number; packBeforeNextClip?: boolean };
+  const alignedIndex = new Map<T, number>();
+  aligned.forEach((track, i) => alignedIndex.set(track, i));
+  const origPos = overflow.map(track => alignedIndex.get(track)!);
+  const maxBefore: number[] = [];
+  let runMax = -1;
+  for (let k = 0; k < origPos.length; k++) {
+    maxBefore.push(runMax);
+    if (origPos[k] > runMax) runMax = origPos[k];
+  }
+  const minAfter = Array.from<number>({ length: origPos.length });
+  let runMin = Infinity;
+  for (let k = origPos.length - 1; k >= 0; k--) {
+    minAfter[k] = runMin;
+    if (origPos[k] < runMin) runMin = origPos[k];
+  }
+  const markReordered = (movedOverflow: ReadonlySet<number>) => {
+    const reordered = new Set<T>();
+    for (let k = 0; k < overflow.length; k++) {
+      if (movedOverflow.has(origPos[k]) || maxBefore[k] > origPos[k] || minAfter[k] < origPos[k]) {
+        reordered.add(overflow[k]);
+      }
+    }
+    return reordered;
+  };
+
+  type OrderedTrack = T & {
+    preferredClipIndex?: number;
+    fitBeforeClipIndex?: number;
+    packBeforeNextClip?: boolean;
+    packIfTruncated?: boolean;
+  };
   let orderedVoices: OrderedTrack[];
   if (lastBoundIdx === -1 || !overflow.length) {
+    const reorderedOverflow = markReordered(new Set());
     let nextOverflow = 0;
-    orderedVoices = aligned.map(track =>
-      track.clipIndex === undefined && track.overflowOrder !== undefined
-        ? overflow[nextOverflow++]
-        : track);
+    orderedVoices = aligned.map(track => {
+      if (track.clipIndex === undefined && track.overflowOrder !== undefined) {
+        const next = overflow[nextOverflow++];
+        return reorderedOverflow.has(next) ? { ...next, packIfTruncated: true } : next;
+      }
+      return track;
+    });
   } else {
     orderedVoices = [];
     const movedOverflow = new Set<number>();
@@ -217,13 +258,22 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
       }
     }
 
+    const reorderedOverflow = markReordered(movedOverflow);
     let nextOverflow = 0;
     for (let i = 0; i < aligned.length; i++) {
       if (!movedOverflow.has(i) && i <= lastBoundIdx) continue;
       const track = aligned[i];
       if (track.overflowOrder !== undefined) {
         const next = overflow[nextOverflow++];
-        orderedVoices.push(movedOverflow.has(i) ? { ...next, packBeforeNextClip: true } : next);
+        const packBeforeNextClip = movedOverflow.has(i);
+        const packIfTruncated = reorderedOverflow.has(next);
+        orderedVoices.push(packBeforeNextClip || packIfTruncated
+          ? {
+            ...next,
+            ...(packBeforeNextClip ? { packBeforeNextClip: true } : {}),
+            ...(packIfTruncated ? { packIfTruncated: true } : {}),
+          }
+          : next);
       } else {
         orderedVoices.push(track);
       }
