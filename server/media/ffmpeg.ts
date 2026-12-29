@@ -68,6 +68,8 @@ export interface StitchAudioInput {
   role?: 'voiceover' | 'bgm' | 'sfx';
   startSec?: number;
   clipIndex?: number;
+  preferredClipIndex?: number;
+  fitBeforeClipIndex?: number;
   volume?: number;
   loop?: boolean;
   trimStartSec?: number;
@@ -1023,28 +1025,26 @@ export async function alignSequentialAudioTracks(
       continue;
     }
 
-    const mappedStart =
-      track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined;
-    const slotStart = mappedStart ?? clipStartTimes[voiceoverIdx] ?? nextVoiceoverSec;
-    const startSec = Math.max(nextVoiceoverSec, slotStart);
     let audioDur = 3;
     try {
       const probe = await probeMedia(track.path, signal);
-      if (probe.durationSec > 0) {
-        audioDur = probe.durationSec;
+      if (probe.durationSec > 0) audioDur = probe.durationSec;
+    } catch { /* Keep default duration fallback */ }
+    const step = Math.max(0.5, audioDur);
+    let clipIdx = track.clipIndex;
+    if (clipIdx === undefined && track.preferredClipIndex !== undefined) {
+      const pref = clipStartTimes[track.preferredClipIndex];
+      const limit = track.fitBeforeClipIndex !== undefined ? clipStartTimes[track.fitBeforeClipIndex] : undefined;
+      if (pref !== undefined && (limit === undefined || Math.max(nextVoiceoverSec, pref) + step <= limit + 1e-6)) {
+        clipIdx = track.preferredClipIndex;
       }
-    } catch {
-      // Keep default duration fallback
     }
-    nextVoiceoverSec = startSec + Math.max(0.5, audioDur);
-    voiceoverIdx =
-      track.clipIndex !== undefined ? Math.max(voiceoverIdx, track.clipIndex + 1) : voiceoverIdx + 1;
-
-    aligned.push({
-      ...track,
-      startSec: Number(startSec.toFixed(3)),
-      volume: track.volume ?? 1.0,
-    });
+    const slotStart = (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined)
+      ?? clipStartTimes[voiceoverIdx] ?? nextVoiceoverSec;
+    const startSec = Math.max(nextVoiceoverSec, slotStart);
+    nextVoiceoverSec = startSec + step;
+    voiceoverIdx = clipIdx !== undefined ? Math.max(voiceoverIdx, clipIdx + 1) : voiceoverIdx + 1;
+    aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 1.0 });
   }
 
   return aligned;

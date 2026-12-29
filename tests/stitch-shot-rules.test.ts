@@ -138,13 +138,16 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
   assert.deepEqual(reusedResult.raw, ['B', 'B', 'A']);
   assert.deepEqual(reusedResult.ordered.map(entry => entry.id), ['aA', 'aY', 'aB']);
 
-  // Standalone narration before a later bound cut keeps its slot when overflow is deferred.
+  // Standalone narration before a later bound cut keeps its preferred slot (bounded by the cut) when overflow is deferred.
   const xyB = orderStitchAudioTracks([
     { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
     { id: 'Y', role: 'voiceover' as const },
     { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
   ]);
-  assert.deepEqual(xyB.map(e => [e.id, e.clipIndex]), [['Y', 1], ['B', 2], ['X', undefined]]);
+  assert.deepEqual(
+    xyB.map(e => [e.id, e.clipIndex, e.preferredClipIndex, e.fitBeforeClipIndex]),
+    [['Y', undefined, 1, 2], ['B', 2, undefined, undefined], ['X', undefined, undefined, undefined]],
+  );
 
   // Multiple overflows or standalone narrations never collide with the later bound cut.
   const twoOverflows = orderStitchAudioTracks([
@@ -153,7 +156,15 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
     { id: 'Y', role: 'voiceover' as const },
     { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
   ]);
-  assert.deepEqual(twoOverflows.map(e => [e.id, e.clipIndex]), [['Y', 1], ['B', 2], ['X1', undefined], ['X2', undefined]]);
+  assert.deepEqual(
+    twoOverflows.map(e => [e.id, e.clipIndex, e.preferredClipIndex, e.fitBeforeClipIndex]),
+    [
+      ['Y', undefined, 1, 2],
+      ['B', 2, undefined, undefined],
+      ['X1', undefined, undefined, undefined],
+      ['X2', undefined, undefined, undefined],
+    ],
+  );
 
   const twoStandalone = orderStitchAudioTracks([
     { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
@@ -161,15 +172,29 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
     { id: 'Y2', role: 'voiceover' as const },
     { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
   ]);
-  assert.deepEqual(twoStandalone.map(e => [e.id, e.clipIndex]), [['Y1', undefined], ['Y2', undefined], ['B', 2], ['X', undefined]]);
+  assert.deepEqual(
+    twoStandalone.map(e => [e.id, e.clipIndex, e.preferredClipIndex]),
+    [['Y1', undefined, undefined], ['Y2', undefined, undefined], ['B', 2, undefined], ['X', undefined, undefined]],
+  );
 
-  // Standalone narration without room before a bound cut moves after it while keeping relative order with overflow.
-  const noRoom = orderStitchAudioTracks([
+  // Leading standalone narration stays in place ahead of bound shots even when overflow follows or precedes bound dialogue.
+  const leadingTrailing = orderStitchAudioTracks([
+    { id: 'Y', role: 'voiceover' as const },
+    { id: 'A', role: 'voiceover' as const, clipIndex: 0 },
+    { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
+    { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
+  ]);
+  assert.deepEqual(leadingTrailing.map(e => [e.id, e.preferredClipIndex]), [['Y', undefined], ['A', undefined], ['B', undefined], ['X', undefined]]);
+
+  const leadingWithEarlierOverflow = orderStitchAudioTracks([
     { id: 'X', role: 'voiceover' as const, overflowOrder: 0 },
     { id: 'Y', role: 'voiceover' as const },
     { id: 'B', role: 'voiceover' as const, clipIndex: 0 },
   ]);
-  assert.deepEqual(noRoom.map(e => [e.id, e.clipIndex]), [['B', 0], ['X', undefined], ['Y', undefined]]);
+  assert.deepEqual(
+    leadingWithEarlierOverflow.map(e => [e.id, e.clipIndex, e.preferredClipIndex]),
+    [['Y', undefined, undefined], ['B', 0, undefined], ['X', undefined, undefined]],
+  );
 
   // Trailing standalone narration preserves relative order with scripted overflow after the final bound shot.
   const trailingNarration = orderStitchAudioTracks([
@@ -197,7 +222,7 @@ test('stitch audio ordering keeps path order for matching and sorts scripted voi
   ]);
   assert.deepEqual(noBound.map(e => e.id), ['X', 'Y']);
 
-  // Non-voiceover tracks stay in place around sorted bound voices, fitting standalone narration, and deferred overflow.
+  // Non-voiceover tracks stay in place around sorted bound voices, standalone narration, and deferred overflow.
   const mixed = [
     { id: 'bgm', role: 'bgm' as const },
     { id: 'B', role: 'voiceover' as const, clipIndex: 2 },
@@ -563,4 +588,77 @@ test('trailing standalone narration preserves scripted overflow order after the 
       `${mode} 3 clips (X precedes Y)`,
     );
   }
+});
+
+test('leading standalone narration preserves bound dialogue and trailing overflow', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+
+  // Shorter case: two 1 s clips with short recordings Y, A, B, X — X remains audible at 1.5 s.
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'YABX' };
+    const shortCase = stitchCase({
+      id: `leading-narration-short-${mode}`,
+      shots: 'A1 B2 X-',
+      clips: '12',
+      voices: 'YABX',
+      ...modeField,
+      sub: 'A/B',
+      voice: 'Y~A/B~X',
+    }, canvas, media);
+    assert.deepEqual(
+      await renderCase(server, shortCase.doc, shortCase.body, project.rootDir, '12'),
+      { sub: 'A/B', voice: 'Y~A/B~X' },
+      `${mode} short leading narration`,
+    );
+  }
+
+  // Longer case: clips lasting 2 s, 0.5 s and 1 s with 1.6 s Y, bound A and B, then overflow X.
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 2], ['2', 0.5], ['3', 1]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 1.6));
+  timedMedia.Y = { ...media.Y, durationSec: 1.6 };
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'YABX' };
+    const longCase = stitchCase({
+      id: `leading-narration-long-${mode}`,
+      shots: 'A1 C- B3 X-',
+      silent: 'C',
+      clips: '123',
+      voices: 'YABX',
+      ...modeField,
+      sub: 'A/C/B',
+      voice: 'Y/A/B~X',
+    }, canvas, timedMedia);
+    const { pcm } = await renderOutput(server, longCase.doc, longCase.body, project.rootDir);
+    const label = `${mode} long leading narration`;
+    assert.equal(audible(pcm, 0), 'Y', label + ' Y start');
+    assert.equal(audible(pcm, 1), 'Y', label + ' Y mid');
+    assert.equal(audible(pcm, 1.6), 'A', label + ' A after Y');
+    assert.equal(audible(pcm, 2.5), 'B', label + ' B at 2.5 s');
+    assert.equal(audible(pcm, 3), 'X', label + ' X at 3 s');
+  }
+
+  // Deferred overflow before a long standalone Y: when 1.6 s Y does not fit in the 0.5 s gap [2 s, 2.5 s],
+  // Y starts at 0 s instead of pushing B (2.5 s) and X (3 s) past the 3.5 s video.
+  const tightGap = stitchCase({
+    id: 'overflow-tight-gap-duration-fit',
+    shots: 'A- C- B3 X-',
+    silent: 'AC',
+    clips: '123',
+    voices: 'XYB',
+    entry: 'B',
+    sub: 'A/C/B',
+    voice: 'Y/-/B~X',
+  }, canvas, timedMedia);
+  const { pcm } = await renderOutput(server, tightGap.doc, tightGap.body, project.rootDir);
+  assert.equal(audible(pcm, 0), 'Y', 'tight gap Y falls back to 0 s');
+  assert.equal(audible(pcm, 1), 'Y', 'tight gap Y audible through 1 s');
+  assert.equal(audible(pcm, 2.5), 'B', 'tight gap B stays at 2.5 s');
+  assert.equal(audible(pcm, 3), 'X', 'tight gap X remains audible at 3 s');
 });
