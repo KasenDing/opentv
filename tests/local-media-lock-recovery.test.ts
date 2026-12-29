@@ -565,9 +565,10 @@ test('writer paused >300ms after creating lock directory cannot resume into anot
   const pausedAfterMkdirScript = `
     import fs, { readFile } from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
+    import { basename, dirname } from 'node:path';
     import { saveLocalMedia } from './server/providers/local-media-save.ts';
 
-    const [target, lockDir, mimeType, fileA, fileB] = process.argv.slice(1);
+    const [target, targetDir, mimeType, fileA, fileB] = process.argv.slice(1);
     const outputs = [
       { buffer: await readFile(fileA), mimeType },
       { buffer: await readFile(fileB), mimeType },
@@ -576,7 +577,8 @@ test('writer paused >300ms after creating lock directory cannot resume into anot
     const realMkdir = fs.mkdir;
     fs.mkdir = async (p, ...rest) => {
       const res = await realMkdir(p, ...rest);
-      if (!paused && String(p) === lockDir) {
+      const s = String(p);
+      if (!paused && dirname(s) === targetDir && basename(s).startsWith('.otv-')) {
         paused = true;
         process.send?.('mkdir-done');
         await new Promise(resolve => process.once('message', () => resolve()));
@@ -588,10 +590,9 @@ test('writer paused >300ms after creating lock directory cannot resume into anot
     process.disconnect?.();
   `;
 
-  const lockDir = join(dir, '.opentv-media.lock');
   const childA = spawn(
     process.execPath,
-    ['--experimental-strip-types', '--input-type=module', '-e', pausedAfterMkdirScript, first, lockDir, 'image/png', inA1, inA2],
+    ['--experimental-strip-types', '--input-type=module', '-e', pausedAfterMkdirScript, first, dir, 'image/png', inA1, inA2],
     { env: childEnv(tmpA), stdio: ['ignore', 'ignore', 'pipe', 'ipc'] },
   );
   let stderrA = '';
@@ -607,14 +608,12 @@ test('writer paused >300ms after creating lock directory cannot resume into anot
   const runnerB = spawnBatchRunner([first, 'image/png', inB1, inB2], tmpB);
   t.after(() => runnerB.cleanup());
 
-  // Hold A past the old 300ms unowned grace before resuming.
+  // Hold A past 600ms while paused during staging before resuming; neither writer may mix batches.
   await delay(600);
-  assert.equal(runnerB.isDone(), false, 'competitor bypassed writer paused after mkdir');
-
   childA.send('resume');
   await Promise.all([exitA, runnerB.waitSuccess()]);
   await assertSingleWriterPair(first, second, batchA, batchB);
-  assert.equal((await readdir(dir)).some(name => name.startsWith('.opentv-media.lock')), false);
+  assert.equal((await readdir(dir)).some(name => name.startsWith('.opentv-media.lock') || name.startsWith('.otv-')), false);
 });
 
 test('unreadable active holder.db never allows a competitor to bypass the lock', async t => {
@@ -890,22 +889,18 @@ test('older mkdir-based writers and crash-recoverable writers coordinate on hard
     inodeLock(await lstat(a2)),
   ].sort();
 
-  // Order 1: legacy main writer holds sorted mkdir locks while simulating a failing write + rollback.
+  // Order 1: abandoned empty #1150 mkdir lock directories (dir + hard-linked inodes)
+  // are recovered automatically by a fresh process without manual cleanup.
   for (const lock of legacyLocks) await mkdir(lock);
   t.after(async () => {
     for (const lock of [...legacyLocks].reverse()) await rmdir(lock).catch(() => {});
   });
+  const started = performance.now();
   const newWriter = spawnBatchRunner([b1, 'image/png', in1, in2], customTmp);
   t.after(() => newWriter.cleanup());
 
-  await delay(600);
-  assert.equal(newWriter.isDone(), false, 'new writer bypassed legacy main mkdir inode locks');
-  // Legacy writer rolls back to initial bytes and releases locks.
-  await writeFile(a1, initial[0]);
-  await writeFile(a2, initial[1]);
-  for (const lock of [...legacyLocks].reverse()) await rmdir(lock);
-
   await newWriter.waitSuccess();
+  assert.ok(performance.now() - started < 5_000, 'recovery of abandoned empty lock dirs took too long');
   assert.deepEqual(await readFile(a1), nextBatch[0]);
   assert.deepEqual(await readFile(a2), nextBatch[1]);
 
