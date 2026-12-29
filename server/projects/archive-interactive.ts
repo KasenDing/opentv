@@ -5,7 +5,8 @@ import { Readable } from 'node:stream';
 import type JSZip from 'jszip';
 import type { Entry, ZipFile } from 'yauzl';
 import { hostedApiPrefix, standaloneApiPrefix } from '../../shared/api-prefix.ts';
-import { type ArchiveAssetVisitor, collectSafePaths } from './archive-output.ts';
+import type { ProjectArchiveMode } from '../../shared/types.ts';
+import { type ArchiveAssetVisitor, collectSafePaths, resolvePaddedAsset } from './archive-output.ts';
 import { readDocument } from './archive-reader.ts';
 import { type ProjectStore, writeJsonAtomic } from './store.ts';
 
@@ -118,6 +119,7 @@ export async function collectHiddenInteractivePosters(
   store: ProjectStore,
   projectId: string,
   records: Array<{ rel: string; story: Record<string, unknown> }>,
+  mode: ProjectArchiveMode,
   signal?: AbortSignal,
 ): Promise<Map<string, string>> {
   const files = new Map<string, string>();
@@ -126,9 +128,15 @@ export async function collectHiddenInteractivePosters(
   for (const record of records) {
     visitInteractiveAssets(record.story, collectSafePaths(referenced));
   }
-  for (const rel of referenced) {
+  for (const raw of referenced) {
     signal?.throwIfAborted();
-    if (!rel.startsWith('assets/interactive/')) continue;
+    const rel = mode === 'lightweight' && raw !== raw.trim()
+      ? await resolvePaddedAsset(store, projectId, raw).catch(() => {
+          // fail-open: skip unresolvable padded poster reference during archive export.
+          return undefined;
+        })
+      : raw;
+    if (!rel || !rel.startsWith('assets/interactive/')) continue;
     if (/^assets\/\.template-media(?:\/|$)/i.test(rel)) continue;
     const base = path.posix.basename(rel);
     if (!base.startsWith('.') || base === '.DS_Store') continue;

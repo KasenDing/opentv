@@ -402,7 +402,7 @@ async function projectArchive(
   // The directory walk skips child symlinks but still needs a trusted root.
   await store.resolveAssetAbsolutePath(projectId, 'assets');
   const existing = await listArchiveAssetFiles(project.rootDir, signal);
-  const hiddenPosters = await collectHiddenInteractivePosters(store, projectId, interactiveRecords, signal);
+  const hiddenPosters = await collectHiddenInteractivePosters(store, projectId, interactiveRecords, mode, signal);
   for (const rel of hiddenPosters.keys()) existing.add(rel);
   const referencedPaths = await assets.resolve(
     inlinedAssets.values(),

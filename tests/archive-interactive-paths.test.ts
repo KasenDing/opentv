@@ -164,3 +164,91 @@ test('dot-prefixed files outside assets/interactive/ stay excluded by hidden-fil
   assert.equal(restored.nodes[0].media.posterPath, outsideDotPath);
   await assert.rejects(readFile(path.join(imported.project.rootDir, outsideDotPath)), { code: 'ENOENT' });
 });
+
+for (const [label, posterDir, paddedRef, expectRenamed] of [
+  ['surrounding ASCII spaces', 'story', ' assets/interactive/story/.intro-poster.png ', false],
+  ['trailing ASCII space', 'story', 'assets/interactive/story/.intro-poster.png ', false],
+  ['trailing Unicode whitespace', 'story', 'assets/interactive/story/.intro-poster.png\u3000', false],
+  ['padded __MACOSX hidden poster', '__MACOSX', ' assets/interactive/__MACOSX/.intro-poster.png ', true],
+] as const) {
+  test(`lightweight export preserves hidden interactive poster referenced with ${label} and supports HTML export`, async t => {
+    const { store, project, service } = await fixture(t);
+    const mainPath = 'assets/main.png';
+    const posterPath = `assets/interactive/${posterDir}/.intro-poster.png`;
+    const mainPng = makeValidPng(30, 140, 220);
+    const posterPng = makeValidPng(220, 140, 30);
+
+    await mkdir(path.join(project.rootDir, `assets/interactive/${posterDir}`), { recursive: true });
+    await writeFile(path.join(project.rootDir, mainPath), mainPng);
+    await writeFile(path.join(project.rootDir, posterPath), posterPng);
+
+    const story = makeStory(project.id, posterDir, paddedRef, mainPath);
+    story.nodes[1].media.assetPath = mainPath;
+    await service.saveStory(project.id, story);
+
+    const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+    await rm(project.rootDir, { recursive: true });
+    const imported = await importProjectZip(store, buffer);
+    const { story: restored } = await service.getStory(imported.project.id, posterDir);
+    const restoredPoster = restored.nodes[0].media.posterPath;
+    assert.ok(restoredPoster);
+    if (expectRenamed) {
+      assert.equal(restoredPoster.includes('__MACOSX'), false);
+    } else {
+      assert.equal(restoredPoster, posterPath);
+    }
+    assert.equal(restored.coverAssetPath, restoredPoster);
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, restoredPoster)), posterPng);
+    assert.deepEqual(await readFile(path.join(imported.project.rootDir, mainPath)), mainPng);
+
+    const htmlExport = await exportInteractiveStory(store, restored, { format: 'html' });
+    assert.ok(htmlExport.buffer.length > 0);
+  });
+}
+
+test('lightweight export prefers literal trailing-Unicode-whitespace hidden poster over shorter sibling (#1136)', async t => {
+  const { store, project, service } = await fixture(t);
+  const mainPath = 'assets/main.png';
+  const shorterPath = 'assets/interactive/story/.intro-poster.png';
+  const longerPath = 'assets/interactive/story/.intro-poster.png\u3000';
+  const shorterPng = makeValidPng(0, 0, 255);
+  const longerPng = makeValidPng(255, 0, 0);
+
+  await mkdir(path.join(project.rootDir, 'assets/interactive/story'), { recursive: true });
+  await writeFile(path.join(project.rootDir, mainPath), makeValidPng(10, 20, 30));
+  await writeFile(path.join(project.rootDir, shorterPath), shorterPng);
+  await writeFile(path.join(project.rootDir, longerPath), longerPng);
+  await service.saveStory(project.id, makeStory(project.id, 'story', longerPath, mainPath));
+
+  const { buffer } = await exportProjectZip(store, project.id, { mode: 'lightweight' });
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const { story: restored } = await service.getStory(imported.project.id, 'story');
+  assert.equal(restored.nodes[0].media.posterPath, longerPath);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, longerPath)), longerPng);
+  await assert.rejects(readFile(path.join(imported.project.rootDir, shorterPath)), { code: 'ENOENT' });
+});
+
+test('full export keeps missing trailing-Unicode-whitespace hidden poster recoverable instead of substituting shorter sibling', async t => {
+  const { store, project, service } = await fixture(t);
+  const mainPath = 'assets/main.png';
+  const shorterPath = 'assets/interactive/story/.intro-poster.png';
+  const longerPath = 'assets/interactive/story/.intro-poster.png\u3000';
+  const shorterPng = makeValidPng(0, 0, 255);
+  const longerPng = makeValidPng(255, 0, 0);
+
+  await mkdir(path.join(project.rootDir, 'assets/interactive/story'), { recursive: true });
+  await writeFile(path.join(project.rootDir, mainPath), makeValidPng(10, 20, 30));
+  await writeFile(path.join(project.rootDir, shorterPath), shorterPng);
+  await service.saveStory(project.id, makeStory(project.id, 'story', longerPath, mainPath));
+
+  const { buffer } = await exportProjectZip(store, project.id);
+  await rm(project.rootDir, { recursive: true });
+  const imported = await importProjectZip(store, buffer);
+  const { story: restored } = await service.getStory(imported.project.id, 'story');
+  assert.equal(restored.nodes[0].media.posterPath, longerPath);
+  assert.equal(restored.coverAssetPath, longerPath);
+  await mkdir(path.join(imported.project.rootDir, 'assets/interactive/story'), { recursive: true });
+  await writeFile(path.join(imported.project.rootDir, longerPath), longerPng);
+  assert.deepEqual(await readFile(path.join(imported.project.rootDir, restored.nodes[0].media.posterPath!)), longerPng);
+});
