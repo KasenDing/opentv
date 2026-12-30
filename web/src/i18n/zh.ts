@@ -92,6 +92,10 @@ export const zh = {
   scultaSetup: scultaSetup['zh-CN'],
   invalidScultaOutput: (format: string) => `生成的 ${format} 文件格式无效，未保存。请检查建模工具版本后重试。`,
   emptyScultaOutput: (format: string) => `生成的 ${format} 文件为空，未保存。请检查模型后重试。`,
+  referenceUploadResult: (count: number, failed: string[]) => {
+    const added = count ? `已添加 ${count} 个参考素材。` : '';
+    return failed.length ? `${added}上传失败：${failed.join('、')}` : added;
+  },
   videoReferences: {
     title: '音视频链接', done: '完成', saved: '链接随项目保存，请勿填写含密钥的链接。',
     video: '参考视频', audio: '参考音频', add: '添加链接', remove: '移除', earlier: '上移',
@@ -405,6 +409,14 @@ export const zh = {
     cancelJob: '取消任务',
     recheckMedia: '重新检测素材',
     replaceMedia: '请替换素材',
+    characterLockTitle: '选择锁定要使用的角色',
+    characterLockHint: '多个角色共用同一个 ID。请为当前镜头选择角色，其他镜头仍需单独选择。',
+    characterLockProject: '应用到所有画布的全部镜头',
+    characterLockConfirm: (name: string, id: string) => `确定为项目所有画布中锁定「${id}」的镜头统一使用「${name}」吗？其他同 ID 角色将保留素材并使用新 ID，不再逐个镜头确认。`,
+    characterLockUse: (name: string) => `使用 ${name}`,
+    characterLockCandidateVoice: (name: string, voice: string) => `${name}（音色：${voice}）`,
+    characterLockCandidateNoVoice: (name: string) => `${name}（无音色）`,
+    characterLockUpdated: '已解决角色锁定。',
     nodeList: '节点列表',
     materialSquare: '素材广场',
     assetLibrary: '资产库',

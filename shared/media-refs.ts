@@ -1,4 +1,5 @@
 import { endpoints } from './api-environment.ts';
+import { entitiesForId } from './entity-references.ts';
 import { hasAnySelectedPreset } from './node-presets.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, EditorTimelineClip, StoryEntity } from './types.ts';
 
@@ -22,6 +23,10 @@ export interface MediaInputDiagnostic {
 }
 
 export type MediaHealthMap = Readonly<Record<string, MediaInputDiagnostic>>;
+
+// Web clients supply a path-keyed report. Server-side preflight can also
+// resolve a diagnostic using the full reference, including its owner.
+export type MediaHealthSource = MediaHealthMap | ((ref: ConsumedMediaRef) => MediaInputDiagnostic | undefined);
 
 export interface ConsumedMediaRef {
   sourceProjectId?: string;
@@ -143,11 +148,9 @@ export function collectCanvasMediaRefs(
   }
 
   if (canvas.consistencyLock?.locked) {
-    const entitiesById = new Map((entities ?? []).map((e) => [e.id, e]));
     for (const charId of canvas.consistencyLock.characterIds ?? []) {
-      const entity = entitiesById.get(charId);
-      if (entity?.refAssetPath) {
-        push('image', entity.refAssetPath, entity.name);
+      for (const { entity } of entitiesForId(entities, charId)) {
+        if (entity.refAssetPath) push('image', entity.refAssetPath, entity.name);
       }
     }
   }

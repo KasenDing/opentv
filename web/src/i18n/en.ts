@@ -92,6 +92,10 @@ export const en = {
   scultaSetup: scultaSetup['en-US'],
   invalidScultaOutput: (format: string) => `The modeling tool produced an invalid ${format} file. Nothing was saved. Check the tool version and try again.`,
   emptyScultaOutput: (format: string) => `The generated ${format} file is empty. Nothing was saved. Check the model and try again.`,
+  referenceUploadResult: (count: number, failed: string[]) => {
+    const added = count ? `Attached ${count} reference${count === 1 ? '' : 's'}.` : '';
+    return failed.length ? `${added} Could not upload ${failed.join(', ')}`.trim() : added;
+  },
   videoReferences: {
     title: 'Video & audio links', done: 'Done', saved: 'Links are saved with this project. Do not include credentials.',
     video: 'Reference video', audio: 'Reference audio', add: 'Add link', remove: 'Remove', earlier: 'Move up',
@@ -406,6 +410,14 @@ export const en = {
     cancelJob: 'Cancel',
     recheckMedia: 'Recheck media',
     replaceMedia: 'Replace media',
+    characterLockTitle: 'Choose the character for this lock',
+    characterLockHint: 'Several characters share an ID. Choose one for this shot. Other shots will still need a choice.',
+    characterLockProject: 'Apply to every shot on every canvas',
+    characterLockConfirm: (name: string, id: string) => `Use ${name} for every shot locked to “${id}” on every canvas in this project? All other characters sharing this ID will keep their assets under new IDs. This skips individual shot choices.`,
+    characterLockUse: (name: string) => `Use ${name}`,
+    characterLockCandidateVoice: (name: string, voice: string) => `${name} (voice: ${voice})`,
+    characterLockCandidateNoVoice: (name: string) => `${name} (no voice)`,
+    characterLockUpdated: 'Character lock resolved.',
     nodeList: 'Nodes',
     materialSquare: 'Materials',
     assetLibrary: 'Assets',

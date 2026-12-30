@@ -496,7 +496,8 @@ jobs:
 
       - name: Run offline Node tests
         if: needs.scope.outputs.run_core != 'false'
-        timeout-minutes: 15
+        # Slow runners have needed close to 15 minutes. A hung test still stops after 4.
+        timeout-minutes: 20
         env:
           OPENTV_TEST_ARTIFACTS: ${{ runner.temp }}/test-results
           OPENTV_SKIP_BROWSER_TESTS: '1'
