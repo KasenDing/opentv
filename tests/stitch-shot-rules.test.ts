@@ -1120,3 +1120,86 @@ test('standalone narration between reordered overflow avoids truncating subseque
     assert.equal(audible(pcm, 4.5), 'Y', label + ': Y follows B at 4.5 s');
   }
 });
+
+test('intervening narration accounts for final recording after reordered overflow', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const key of ['1', '2', '3'] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=2:r=24',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: 2 };
+  }
+  for (const [key, dur] of [['A', 0.5], ['X', 0.5], ['B', 0.5], ['C', 1]] as const) {
+    await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, dur));
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+
+  for (const yDur of [1.5, 1] as const) {
+    await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', yDur));
+    const caseMedia = { ...timedMedia, Y: { ...media.Y, durationSec: yDur } };
+
+    for (const cRole of ['standalone', 'scripted'] as const) {
+      const shots = cRole === 'scripted' ? 'A1 D- E- X- Y- C-' : 'A1 D- E- X- Y-';
+      for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+        const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'AYBXC' };
+        const { doc, body } = stitchCase({
+          id: `reordered-five-recordings-${cRole}-y${yDur}-${mode}`,
+          shots,
+          silent: 'DE',
+          clips: '123',
+          voices: 'AYBXC',
+          ...modeField,
+          sub: 'A/D/E',
+          voice: 'A/X~B/Y~C',
+        }, canvas, caseMedia);
+        const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+        const label = `${mode} AYBXC (C=${cRole}, Y=${yDur}s)`;
+        assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+        assert.equal(audible(pcm, 2), 'X', label + ': X at 2 s');
+        assert.equal(audible(pcm, 2.5), 'B', label + ': B packs at 2.5 s');
+        if (yDur === 1.5) {
+          assert.equal(audible(pcm, 3), 'Y', label + ': Y starts at 3 s');
+          assert.equal(audible(pcm, 4.3), 'Y', label + ': Y tail at 4.3 s');
+          assert.equal(audible(pcm, 4.5), 'C', label + ': C starts at 4.5 s');
+          assert.equal(audible(pcm, 5), 'C', label + ': C mid at 5 s');
+          assert.equal(audible(pcm, 5.3), 'C', label + ': C tail at 5.3 s');
+          assert.equal(audible(pcm, 5.7), '', label + ': silent after C ends');
+        } else {
+          assert.equal(audible(pcm, 4), 'Y', label + ': Y starts at 4 s');
+          assert.equal(audible(pcm, 4.8), 'Y', label + ': Y tail at 4.8 s');
+          assert.equal(audible(pcm, 5), 'C', label + ': C starts at 5 s');
+          assert.equal(audible(pcm, 5.5), 'C', label + ': C mid at 5.5 s');
+          assert.equal(audible(pcm, 5.8), 'C', label + ': C full through 5.8 s');
+        }
+      }
+    }
+  }
+
+  // Already-ordered A, X, B, Y, C keeps B at the 4 s cut for both standalone and scripted C.
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 0.5));
+  const orderedMedia = { ...timedMedia, Y: { ...media.Y, durationSec: 0.5 } };
+  for (const [cRole, mode] of [['standalone', 'storyboard'], ['scripted', 'explicit']] as const) {
+    const shots = cRole === 'scripted' ? 'A1 D- E- X- Y- C-' : 'A1 D- E- X- Y-';
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : { audio: 'AXBYC' };
+    const { doc, body } = stitchCase({
+      id: `already-ordered-five-recordings-${cRole}-${mode}`,
+      shots,
+      silent: 'DE',
+      clips: '123',
+      voices: 'AXBYC',
+      ...modeField,
+      sub: 'A/D/E',
+      voice: 'A/X/B~C',
+    }, canvas, orderedMedia);
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const label = `${mode} AXBYC (C=${cRole})`;
+    assert.equal(audible(pcm, 0), 'A', label + ': A at 0 s');
+    assert.equal(audible(pcm, 2), 'X', label + ': X at 2 s');
+    assert.equal(audible(pcm, 2.5), '', label + ': silent gap before 4 s cut');
+    assert.equal(audible(pcm, 4), 'B', label + ': B keeps 4 s cut');
+    assert.equal(audible(pcm, 4.5), 'Y', label + ': Y at 4.5 s');
+    assert.equal(audible(pcm, 5), 'C', label + ': C starts at 5 s');
+    assert.equal(audible(pcm, 5.8), 'C', label + ': C full through 5.8 s');
+  }
+});

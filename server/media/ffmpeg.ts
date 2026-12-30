@@ -991,18 +991,25 @@ export async function alignSequentialAudioTracks(clips: StitchClipInput[], track
     voiceDurs.set(i, audioDur);
     voiceSteps.set(i, Math.max(0.5, audioDur));
   }
-  const reorderedTruncSpan = (startIndex: number): number | undefined => {
-    let span = 0, totalEnd = 0, reorderedEnd = 0, hasReordered = false;
+  const shouldPackForReordered = (startIndex: number, nextClip: number, packedAt: number): boolean => {
+    let span = 0, runEnd = 0, runHasReordered = false, inRun = true;
+    let tCut = nextClip, tPack = packedAt, cutEnd = 0, packEnd = 0, anyReordered = false;
     for (let j = startIndex; j < tracks.length; j++) {
       const dur = voiceDurs.get(j);
       if (dur === undefined) continue;
-      if (j > startIndex && tracks[j].clipIndex !== undefined) break;
-      const end = span + dur;
-      totalEnd = Math.max(totalEnd, end);
-      if (tracks[j].packIfTruncated) { hasReordered = true; reorderedEnd = Math.max(reorderedEnd, end); }
-      span += voiceSteps.get(j)!;
+      const step = voiceSteps.get(j)!;
+      if (j > startIndex && tracks[j].clipIndex !== undefined) {
+        inRun = false;
+        const boundStart = clipStartTimes[tracks[j].clipIndex!];
+        if (boundStart !== undefined) { tCut = Math.max(tCut, boundStart); tPack = Math.max(tPack, boundStart); }
+      }
+      if (tracks[j].packIfTruncated) { anyReordered = true; if (inRun) runHasReordered = true; }
+      if (inRun) { runEnd = Math.max(runEnd, span + dur); span += step; }
+      cutEnd = Math.max(cutEnd, tCut + dur); tCut += step;
+      packEnd = Math.max(packEnd, tPack + dur); tPack += step;
     }
-    return hasReordered ? (tracks[startIndex].packIfTruncated ? totalEnd : reorderedEnd) : undefined;
+    return (runHasReordered && nextClip + runEnd > totalClipSec + 1e-6)
+      || (anyReordered && nextClip > packedAt + 1e-6 && cutEnd > totalClipSec + 1e-6 && packEnd < cutEnd - 1e-6);
   };
   let voiceoverIdx = 0, nextVoiceoverSec = 0, sfxIdx = 0;
   const aligned: StitchAudioInput[] = [];
@@ -1031,11 +1038,8 @@ export async function alignSequentialAudioTracks(clips: StitchClipInput[], track
       }
     }
     const nextClip = clipStartTimes[voiceoverIdx];
-    let pack = clipIdx === undefined && Boolean(track.packBeforeNextClip) && nextClip !== undefined;
-    if (!pack && clipIdx === undefined && nextClip !== undefined) {
-      const needed = reorderedTruncSpan(i);
-      if (needed !== undefined && nextClip + needed > totalClipSec + 1e-6) pack = true;
-    }
+    const pack = clipIdx === undefined && nextClip !== undefined
+      && (Boolean(track.packBeforeNextClip) || shouldPackForReordered(i, nextClip, nextVoiceoverSec));
     const slotStart = pack ? nextVoiceoverSec : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
     const startSec = Math.max(nextVoiceoverSec, slotStart);
     nextVoiceoverSec = startSec + step;
