@@ -153,40 +153,25 @@ const ROLLBACK_CHUNK_BYTES = 1024 * 1024;
 const ROLLBACK_FD_RETRIES = 20;
 const ROLLBACK_FD_RETRY_MS = 15;
 
-async function verifyHandleMatchesBackup(
+async function verifyHandleSliceMatchesBackup(
   handle: FileHandle,
-  backup: string,
-  expectedSize: number,
-  existingBackupHandle?: FileHandle,
-): Promise<void> {
-  const ownSource = !existingBackupHandle;
-  const source = existingBackupHandle ?? await open(backup, 'r');
-  try {
-    if (Number((await source.stat({ bigint: true })).size) !== expectedSize) {
-      throw new Error('The file backup changed size.');
+  source: FileHandle,
+  start: number,
+  end: number,
+  targetChunk: Buffer,
+  backupChunk: Buffer,
+): Promise<boolean> {
+  for (let position = start; position < end;) {
+    const want = Math.min(targetChunk.length, end - position);
+    const backupRead = await source.read(backupChunk, 0, want, position);
+    if (!backupRead.bytesRead) throw new Error('The file backup ended early.');
+    const targetRead = await handle.read(targetChunk, 0, backupRead.bytesRead, position);
+    if (!targetRead.bytesRead || !targetChunk.subarray(0, targetRead.bytesRead).equals(backupChunk.subarray(0, targetRead.bytesRead))) {
+      return false;
     }
-    const targetChunk = Buffer.allocUnsafe(Math.min(Math.max(expectedSize, 1), BACKUP_CHECK_CHUNK_BYTES));
-    const backupChunk = Buffer.allocUnsafe(Math.min(Math.max(expectedSize, 1), BACKUP_CHECK_CHUNK_BYTES));
-    let position = 0;
-    while (position < expectedSize) {
-      const want = Math.min(targetChunk.length, expectedSize - position);
-      const backupRead = await source.read(backupChunk, 0, want, position);
-      if (!backupRead.bytesRead) throw new Error('The file backup ended early.');
-      const targetRead = await handle.read(targetChunk, 0, backupRead.bytesRead, position);
-      if (!targetRead.bytesRead || !targetChunk.subarray(0, targetRead.bytesRead).equals(backupChunk.subarray(0, targetRead.bytesRead))) {
-        throw new Error('The file was edited during the save.');
-      }
-      position += targetRead.bytesRead;
-    }
-    if ((await source.read(backupChunk, 0, 1, expectedSize)).bytesRead) {
-      throw new Error('The file backup changed size.');
-    }
-    if ((await handle.read(targetChunk, 0, 1, expectedSize)).bytesRead) {
-      throw new Error('The file was edited during the save.');
-    }
-  } finally {
-    if (ownSource) await source.close();
+    position += targetRead.bytesRead;
   }
+  return true;
 }
 
 function isFdExhausted(error: unknown) {
@@ -227,12 +212,11 @@ async function readBackupSlice(backup: string, expectedSize: number, start: numb
 async function withExisting(
   target: string,
   expected: FileStats,
-  write: (handle: FileHandle) => Promise<void>,
+  write: (handle: FileHandle, backupSource?: FileHandle) => Promise<void>,
   openTarget: (file: string, flags: string) => Promise<FileHandle> = open,
   checkLibrary: () => Promise<boolean> | void = assertActiveLibrary,
   savedPath?: string,
-  backup?: string,
-  withReserveBackup?: (verify: (existingBackup?: FileHandle) => Promise<void>) => Promise<void>,
+  withReserveBackup?: (verify: (backupSource: FileHandle, reopened: boolean) => Promise<void>) => Promise<void>,
 ) {
   const useBigInt = 'ctimeNs' in expected && expected.ctimeNs !== undefined;
   const handle = await openTarget(target, 'r+');
@@ -251,13 +235,15 @@ async function withExisting(
     const checked = checkLibrary();
     if (checked && await checked) {
       await verifyDestination();
-      if (backup) {
-        const runVerify = (existingBackup?: FileHandle) =>
-          verifyHandleMatchesBackup(handle, backup, Number(expected.size), existingBackup);
-        if (withReserveBackup) await withReserveBackup(runVerify);
-        else await runVerify();
+      if (withReserveBackup) {
+        await withReserveBackup(async (backupSource, reopened) => {
+          if (reopened) await verifyDestination();
+          await write(handle, backupSource);
+        });
+      } else {
+        await write(handle);
       }
-      await verifyDestination();
+      return;
     }
     await write(handle);
   } finally {
@@ -275,6 +261,7 @@ async function restoreExistingSingleFd(
   truncated: boolean,
   expected: FileStats,
   size: number,
+  preWriteMismatch = false,
 ) {
   const previousSize = Number(previous.size);
   const useBigInt = 'ctimeNs' in previous && previous.ctimeNs !== undefined;
@@ -287,13 +274,13 @@ async function restoreExistingSingleFd(
     await checkBackup.close();
   }
   await withExisting(file.target, expected, handle => checkBytes(handle, file.buffer.subarray(0, written)), openForRollback);
-  if (!truncated) {
+  if (!truncated && !preWriteMismatch) {
     for (let pos = written; pos < previousSize; pos += ROLLBACK_CHUNK_BYTES) {
       const bytes = await readBackupSlice(backup, previousSize, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, previousSize));
       await withExisting(file.target, expected, handle => checkBytes(handle, bytes, pos), openForRollback);
     }
   }
-  const restore = truncated ? previousSize : Math.min(previousSize, written);
+  const restore = preWriteMismatch ? written : (truncated ? previousSize : Math.min(previousSize, written));
   let current = expected;
   for (let pos = 0; pos < restore; pos += ROLLBACK_CHUNK_BYTES) {
     const bytes = await readBackupSlice(backup, previousSize, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, restore));
@@ -314,13 +301,14 @@ async function restoreExistingSingleFd(
     }
     await guards(file.target, current).beforeRename();
     assertActiveLibrary();
-    await handle.truncate(previousSize);
+    if (!preWriteMismatch) await handle.truncate(previousSize);
     restored = await statHandle(handle);
     if (Number(restored.size) !== previousSize) throw new Error('The restored file changed size.');
     await guards(file.target, restored).beforeRename();
   }, openForRollback);
-  for (let pos = 0; pos < previousSize; pos += ROLLBACK_CHUNK_BYTES) {
-    const bytes = await readBackupSlice(backup, previousSize, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, previousSize));
+  const verifyEnd = preWriteMismatch ? written : previousSize;
+  for (let pos = 0; pos < verifyEnd; pos += ROLLBACK_CHUNK_BYTES) {
+    const bytes = await readBackupSlice(backup, previousSize, pos, Math.min(pos + ROLLBACK_CHUNK_BYTES, verifyEnd));
     await withExisting(file.target, restored, async handle => {
       await checkBytes(handle, bytes, pos);
       await guards(file.target, restored).beforeRename();
@@ -334,7 +322,7 @@ async function updateExisting(
   backup: string,
   undo: Undo[],
   checkLibrary: () => Promise<boolean> | void = assertActiveLibrary,
-  withReserveBackup?: (verify: (existingBackup?: FileHandle) => Promise<void>) => Promise<void>,
+  withReserveBackup?: (verify: (backupSource: FileHandle, reopened: boolean) => Promise<void>) => Promise<void>,
 ) {
   const previousSize = Number(previous.size);
   const useBigInt = 'ctimeNs' in previous && previous.ctimeNs !== undefined;
@@ -342,6 +330,7 @@ async function updateExisting(
     useBigInt ? handle.stat({ bigint: true }) : handle.stat();
   let written = 0;
   let truncated = false;
+  let preWriteMismatch = false;
   let after: FileStats | undefined;
   undo.push(async () => {
     if (!written && file.buffer.length) return;
@@ -359,11 +348,13 @@ async function updateExisting(
       await withExisting(file.target, expected, async handle => {
         entered = true;
         await checkBytes(handle, file.buffer.subarray(0, written));
-        if (!truncated) {
+        if (!truncated && !preWriteMismatch) {
           await readBackup(backupSource, written, previousSize, (bytes, position) => checkBytes(handle, bytes, position));
         }
-        // Before truncation, the verified tail is already in place.
-        const restore = truncated ? previousSize : Math.min(previousSize, written);
+        // Before truncation, the verified tail is already in place. When a
+        // pre-write chunk check caught an edit at `written`, only restore our
+        // own bytes in [0, written) so the external edit survives untouched.
+        const restore = preWriteMismatch ? written : (truncated ? previousSize : Math.min(previousSize, written));
         let current = expected;
         await readBackup(backupSource, 0, restore, async (bytes, position) => {
           // A slow backup read gives other writers time to edit the next range,
@@ -381,12 +372,12 @@ async function updateExisting(
         }
         await guards(file.target, current).beforeRename();
         assertActiveLibrary();
-        await handle.truncate(previousSize);
+        if (!preWriteMismatch) await handle.truncate(previousSize);
         // An earlier chunk may have changed while a later one was being restored.
-        // Keep the backup unless the complete destination still matches it.
+        // Keep the backup unless the complete restored range still matches it.
         const restored = await statHandle(handle);
         if (Number(restored.size) !== previousSize) throw new Error('The restored file changed size.');
-        await readBackup(backupSource, 0, previousSize, (bytes, position) => checkBytes(handle, bytes, position));
+        await readBackup(backupSource, 0, preWriteMismatch ? written : previousSize, (bytes, position) => checkBytes(handle, bytes, position));
         await guards(file.target, restored).beforeRename();
       });
     } catch (error) {
@@ -402,7 +393,7 @@ async function updateExisting(
         }
         // Re-verify whether library_stale was only caused by EMFILE while holding source + target.
         if (!isFdExhausted(error)) assertActiveLibrary();
-        await restoreExistingSingleFd(file, previous, backup, written, truncated, expected, size);
+        await restoreExistingSingleFd(file, previous, backup, written, truncated, expected, size, preWriteMismatch);
         return;
       }
       throw error;
@@ -410,9 +401,41 @@ async function updateExisting(
       if (source) await source.close();
     }
   });
-  await withExisting(file.target, previous, async handle => {
+  await withExisting(file.target, previous, async (handle, backupSource) => {
     try {
-      await writeBytes(handle, file.buffer, 0, count => { written = count; });
+      if (backupSource) {
+        if (Number((await backupSource.stat({ bigint: true })).size) !== previousSize) {
+          throw new Error('The file backup changed size.');
+        }
+        const chunkLen = Math.min(Math.max(previousSize, file.buffer.length, 1), BACKUP_CHECK_CHUNK_BYTES);
+        const targetChunk = Buffer.allocUnsafe(chunkLen);
+        const backupChunk = Buffer.allocUnsafe(chunkLen);
+        if ((await backupSource.read(backupChunk, 0, 1, previousSize)).bytesRead) {
+          throw new Error('The file backup changed size.');
+        }
+        if ((await handle.read(targetChunk, 0, 1, previousSize)).bytesRead) {
+          throw new Error('The file was edited during the save.');
+        }
+        const overlap = Math.min(file.buffer.length, previousSize);
+        if (file.buffer.length < previousSize) {
+          if (!await verifyHandleSliceMatchesBackup(handle, backupSource, file.buffer.length, previousSize, targetChunk, backupChunk)) {
+            throw new Error('The file was edited during the save.');
+          }
+        }
+        for (let pos = 0; pos < overlap; pos += BACKUP_CHECK_CHUNK_BYTES) {
+          const end = Math.min(pos + BACKUP_CHECK_CHUNK_BYTES, overlap);
+          if (!await verifyHandleSliceMatchesBackup(handle, backupSource, pos, end, targetChunk, backupChunk)) {
+            if (pos > 0) preWriteMismatch = true;
+            throw new Error('The file was edited during the save.');
+          }
+          await writeBytes(handle, file.buffer.subarray(pos, end), pos, count => { written = pos + count; });
+        }
+        if (file.buffer.length > previousSize) {
+          await writeBytes(handle, file.buffer.subarray(previousSize), previousSize, count => { written = previousSize + count; });
+        }
+      } else {
+        await writeBytes(handle, file.buffer, 0, count => { written = count; });
+      }
       // Leave the old tail in place until every new byte has been written.
       await handle.truncate(file.buffer.length);
       truncated = true;
@@ -420,7 +443,7 @@ async function updateExisting(
       after = await statHandle(handle);
     }
     await guards(file.target, after).beforeRename();
-  }, open, checkLibrary, file.savedPath, backup, withReserveBackup);
+  }, open, checkLibrary, file.savedPath, withReserveBackup);
 }
 
 function undoNewFile(file: Destination, next: string, staged: FileStats) {
@@ -563,9 +586,9 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
         };
         if (file.previous) {
           await beforeRename();
-          const withReserveBackup = async (verify: (existingBackup?: FileHandle) => Promise<void>) => {
+          const withReserveBackup = async (verify: (backupSource: FileHandle, reopened: boolean) => Promise<void>) => {
             if (file.backup === firstBackup && reserve) {
-              await verify(reserve);
+              await verify(reserve, false);
               return;
             }
             const hadReserve = Boolean(reserve);
@@ -576,7 +599,12 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
                 console.warn('Could not close the temporary media reserve descriptor.');
               }
             }
-            await verify(undefined);
+            const source = await open(file.backup, 'r');
+            try {
+              await verify(source, hadReserve);
+            } finally {
+              await source.close();
+            }
             if (hadReserve) await acquireReserve();
           };
           await updateExisting(file, file.previous, file.backup, undo, checkActiveLibrary, withReserveBackup);

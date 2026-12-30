@@ -8,6 +8,73 @@ import { rawProcessEnv } from '../server/providers/store.ts';
 
 const run = promisify(execFile);
 
+const FD_BUDGET_HELPERS = `
+    function installFdBudget(budget, configPath, hooks = {}) {
+      let openFds = 0;
+      let trackBudget = false;
+      const realCreateServer = net.createServer;
+      mock.method(net, 'createServer', function(...args) {
+        const server = realCreateServer.apply(this, args);
+        const realListen = server.listen.bind(server);
+        const realClose = server.close.bind(server);
+        let listening = false;
+        server.listen = function(...listenArgs) {
+          if (trackBudget && openFds >= budget) {
+            queueMicrotask(() => {
+              server.emit('error', Object.assign(new Error('too many open files'), { code: 'EMFILE' }));
+            });
+            return server;
+          }
+          const cb = typeof listenArgs.at(-1) === 'function' ? listenArgs.pop() : undefined;
+          return realListen(...listenArgs, () => { listening = true; openFds += 1; cb?.(); });
+        };
+        server.close = function(cb) {
+          return realClose(err => {
+            if (listening) { listening = false; openFds -= 1; }
+            cb?.(err);
+          });
+        };
+        return server;
+      });
+      const realOpen = fs.open;
+      mock.method(fs, 'open', async function(target, flags, ...rest) {
+        if (hooks.beforeOpen) await hooks.beforeOpen(target, openFds, trackBudget);
+        if (trackBudget && openFds >= budget) {
+          throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+        }
+        openFds += 1;
+        try {
+          const handle = await realOpen.call(this, target, flags, ...rest);
+          hooks.afterOpen?.(target, handle);
+          const realClose = handle.close.bind(handle);
+          let closed = false;
+          handle.close = async () => {
+            try { return await realClose(); } finally {
+              if (!closed) { closed = true; openFds -= 1; }
+            }
+          };
+          return handle;
+        } catch (error) {
+          openFds -= 1;
+          throw error;
+        }
+      });
+      const realReadFileSync = fsSync.readFileSync;
+      mock.method(fsSync, 'readFileSync', function(target, ...rest) {
+        if (trackBudget && target === configPath && openFds >= budget) {
+          throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+        }
+        return realReadFileSync.call(this, target, ...rest);
+      });
+      syncBuiltinESMExports();
+      return {
+        get openFds() { return openFds; },
+        get tracking() { return trackBudget; },
+        setTrack(v) { trackBudget = v; },
+      };
+    }
+`;
+
 test('saveLocalMedia preserves originals and cause error when closing the reserve handle fails', async t => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media reserve-close-eio-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -216,84 +283,15 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
     await sample.close();
 
     // Enforce a strict 5-FD budget across IPC locks, file handles, and projects-location.json reads.
-    let openFds = 0;
-    const budget = 5;
-    let trackBudget = false;
-
-    const realCreateServer = net.createServer;
-    mock.method(net, 'createServer', function(...args) {
-      const server = realCreateServer.apply(this, args);
-      const realListen = server.listen.bind(server);
-      const realClose = server.close.bind(server);
-      let listening = false;
-      server.listen = function(...listenArgs) {
-        if (trackBudget && openFds >= budget) {
-          queueMicrotask(() => {
-            server.emit('error', Object.assign(new Error('too many open files'), { code: 'EMFILE' }));
-          });
-          return server;
-        }
-        const cb = typeof listenArgs.at(-1) === 'function' ? listenArgs.pop() : undefined;
-        return realListen(...listenArgs, () => {
-          listening = true;
-          openFds += 1;
-          cb?.();
-        });
-      };
-      server.close = function(cb) {
-        return realClose(err => {
-          if (listening) {
-            listening = false;
-            openFds -= 1;
-          }
-          cb?.(err);
-        });
-      };
-      return server;
-    });
-
-    const realOpen = fs.open;
-    mock.method(fs, 'open', async function(target, flags, ...rest) {
-      if (trackBudget && openFds >= budget) {
-        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
-      }
-      openFds += 1;
-      try {
-        const handle = await realOpen.call(this, target, flags, ...rest);
-        const realClose = handle.close.bind(handle);
-        let closed = false;
-        handle.close = async () => {
-          try {
-            return await realClose();
-          } finally {
-            if (!closed) {
-              closed = true;
-              openFds -= 1;
-            }
-          }
-        };
-        return handle;
-      } catch (error) {
-        openFds -= 1;
-        throw error;
-      }
-    });
-
-    const realReadFileSync = fsSync.readFileSync;
-    mock.method(fsSync, 'readFileSync', function(target, ...rest) {
-      if (trackBudget && target === configPath && openFds >= budget) {
-        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
-      }
-      return realReadFileSync.call(this, target, ...rest);
-    });
-    syncBuiltinESMExports();
+    ${FD_BUDGET_HELPERS}
+    const fd = installFdBudget(5, configPath);
 
     const writerEnv = { OPENTV_TEST_MODE: '1', OPENTV_LIBRARY_LOCKS_DIR: locksDir };
     const writer = new LibraryWriter(location, undefined, writerEnv);
 
     // 1. Two-file save succeeds under exactly 5 free FDs.
     await writer.run(async () => {
-      trackBudget = true;
+      fd.setTrack(true);
       try {
         await saveLocalMedia({
           model: 'mock',
@@ -303,16 +301,16 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
           ],
         }, first);
       } finally {
-        trackBudget = false;
+        fd.setTrack(false);
       }
     });
-    assert.equal(openFds, 0);
+    assert.equal(fd.openFds, 0);
     assert.deepEqual(await readFile(first), next1);
     assert.deepEqual(await readFile(second), next2);
 
     // 2. Rollback after ENOSPC on the second file also succeeds cleanly under 5 free FDs.
-    const rollback1 = Buffer.from('library-rollback-1');
-    const rollback2 = Buffer.from('library-rollback-2');
+    const rollback1 = Buffer.from('library-rollbak-1');
+    const rollback2 = Buffer.from('library-rollbak-2');
     const realWrite = proto.write;
     const writeMock = mock.method(proto, 'write', async function(data, ...args) {
       if (Buffer.isBuffer(data) && data.equals(rollback2)) {
@@ -321,7 +319,7 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
       return realWrite.call(this, data, ...args);
     });
     await writer.run(async () => {
-      trackBudget = true;
+      fd.setTrack(true);
       try {
         await assert.rejects(
           saveLocalMedia({
@@ -338,11 +336,11 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
           },
         );
       } finally {
-        trackBudget = false;
+        fd.setTrack(false);
         writeMock.mock.restore();
       }
     });
-    assert.equal(openFds, 0);
+    assert.equal(fd.openFds, 0);
     assert.deepEqual(await readFile(first), next1);
     assert.deepEqual(await readFile(second), next2);
 
@@ -350,7 +348,7 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
     await assert.rejects(
       writer.run(async () => {
         await writeConfig(2);
-        trackBudget = true;
+        fd.setTrack(true);
         try {
           await saveLocalMedia({
             model: 'mock',
@@ -360,7 +358,7 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
             ],
           }, first);
         } finally {
-          trackBudget = false;
+          fd.setTrack(false);
         }
       }),
       { code: 'library_stale' },
@@ -567,7 +565,7 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
             ],
           }, first),
           error => {
-            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+            assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save|destination changed/i);
             return true;
           },
         );
@@ -599,7 +597,7 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
             ],
           }, first),
           error => {
-            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+            assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save|destination changed/i);
             return true;
           },
         );
@@ -737,7 +735,7 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
             ],
           }, first),
           error => {
-            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+            assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save|destination changed/i);
             return true;
           },
         );
@@ -752,6 +750,334 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
     assert.deepEqual(await readFile(first), expectedDuringScan);
     assert.deepEqual(await readFile(second), largeOriginal2);
     assert.ok((await readdir(locksDir)).length > 0);
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], {
+    timeout: 15_000,
+    env: {
+      ...rawProcessEnv(),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    },
+  });
+  const homeEntries = await readdir(isolatedHome);
+  if (homeEntries.length !== 0) {
+    throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
+  }
+});
+
+test('saveLocalMedia revalidates chunks immediately before overwriting when ctime and mtime do not change', {
+  skip: process.platform !== 'linux' && process.platform !== 'win32',
+}, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media chunk-recheck-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const isolatedHome = join(dir, 'home');
+  const locksDir = join(dir, 'locks');
+  await mkdir(isolatedHome, { recursive: true });
+  await mkdir(locksDir, { recursive: true });
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import net from 'node:net';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { identifyLibrary, LibraryWriter } from './server/projects/library-lock.ts';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    const root = process.argv[1];
+    const libraryDir = join(root, 'projects');
+    const locksDir = join(root, 'locks');
+    const configPath = join(root, 'projects-location.json');
+    await mkdir(libraryDir, { recursive: true });
+    const identity = identifyLibrary(libraryDir);
+    await writeFile(configPath, JSON.stringify({
+      schemaVersion: 1,
+      revision: 1,
+      active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
+      knownRoots: [],
+    }));
+    const location = {
+      ok: true,
+      dir: libraryDir,
+      source: 'config',
+      configPath,
+      revision: 1,
+      activeId: identity.id,
+      volumeId: identity.volumeId,
+      knownRoots: [],
+      overriddenByEnv: false,
+    };
+
+    const first = join(libraryDir, 'frame.bin');
+    const second = join(libraryDir, 'frame-2.bin');
+    const original1 = Buffer.alloc(192 * 1024, 0x41);
+    const original2 = Buffer.alloc(16, 0x42);
+    const replacement1 = Buffer.alloc(192 * 1024, 0x51);
+    const replacement2 = Buffer.alloc(16, 0x52);
+    const editOffset = 64 * 1024 + 7;
+    const editByte = 0xfe;
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+    const pinnedCtimeNs = (await fs.lstat(first, { bigint: true })).ctimeNs;
+    const pinnedMtimeNs = (await fs.lstat(first, { bigint: true })).mtimeNs;
+
+    // Simulate an already-dirty shared-mapping write that leaves ctimeNs and mtimeNs unchanged.
+    const realLstat = fs.lstat;
+    mock.method(fs, 'lstat', async (target, opts) => {
+      const info = await realLstat(target, opts);
+      if (target === first && opts?.bigint) {
+        info.ctimeNs = pinnedCtimeNs;
+        info.mtimeNs = pinnedMtimeNs;
+      }
+      return info;
+    });
+
+    let edited = false;
+    ${FD_BUDGET_HELPERS}
+    const fd = installFdBudget(5, configPath, {
+      afterOpen(target, handle) {
+        if (target === first) {
+          const realStat = handle.stat.bind(handle);
+          handle.stat = async (opts) => {
+            const info = await realStat(opts);
+            if (opts?.bigint) {
+              info.ctimeNs = pinnedCtimeNs;
+              info.mtimeNs = pinnedMtimeNs;
+            }
+            return info;
+          };
+        } else if (typeof target === 'string' && target.endsWith('0.old')) {
+          const realRead = handle.read.bind(handle);
+          handle.read = async (buffer, offset, length, position) => {
+            if (!edited && position === 0 && length > 1) {
+              edited = true;
+              const rawFd = fsSync.openSync(first, 'r+');
+              try {
+                fsSync.writeSync(rawFd, Buffer.from([editByte]), 0, 1, editOffset);
+              } finally {
+                fsSync.closeSync(rawFd);
+              }
+            }
+            return realRead(buffer, offset, length, position);
+          };
+        }
+      },
+    });
+
+    const writer = new LibraryWriter(location, undefined, {
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    });
+    await writer.run(async () => {
+      fd.setTrack(true);
+      try {
+        await assert.rejects(
+          saveLocalMedia({
+            model: 'mock',
+            outputs: [
+              { mimeType: 'image/png', buffer: replacement1 },
+              { mimeType: 'image/png', buffer: replacement2 },
+            ],
+          }, first),
+          error => {
+            assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save/i);
+            assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
+            return true;
+          },
+        );
+      } finally {
+        fd.setTrack(false);
+      }
+    });
+    assert.equal(edited, true);
+    assert.equal(fd.openFds, 0);
+    const expected1 = Buffer.from(original1);
+    expected1[editOffset] = editByte;
+    assert.deepEqual(await readFile(first), expected1);
+    assert.deepEqual(await readFile(second), original2);
+    assert.ok((await readdir(locksDir)).length > 0);
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], {
+    timeout: 15_000,
+    env: {
+      ...rawProcessEnv(),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    },
+  });
+  const homeEntries = await readdir(isolatedHome);
+  if (homeEntries.length !== 0) {
+    throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
+  }
+});
+
+test('saveLocalMedia preserves already-dirty MAP_SHARED edits during reserve-reopen verification', {
+  skip: process.platform !== 'linux',
+}, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media mmap-dirty-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const isolatedHome = join(dir, 'home');
+  const locksDir = join(dir, 'locks');
+  await mkdir(isolatedHome, { recursive: true });
+  await mkdir(locksDir, { recursive: true });
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import { spawn, spawnSync } from 'node:child_process';
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import net from 'node:net';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import { identifyLibrary, LibraryWriter } from './server/projects/library-lock.ts';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    if (spawnSync('python3', ['--version']).status !== 0) {
+      process.exit(0);
+    }
+
+    const root = process.argv[1];
+    const libraryDir = join(root, 'projects');
+    const locksDir = join(root, 'locks');
+    const configPath = join(root, 'projects-location.json');
+    await mkdir(libraryDir, { recursive: true });
+    const identity = identifyLibrary(libraryDir);
+    await writeFile(configPath, JSON.stringify({
+      schemaVersion: 1,
+      revision: 1,
+      active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
+      knownRoots: [],
+    }));
+    const location = {
+      ok: true,
+      dir: libraryDir,
+      source: 'config',
+      configPath,
+      revision: 1,
+      activeId: identity.id,
+      volumeId: identity.volumeId,
+      knownRoots: [],
+      overriddenByEnv: false,
+    };
+
+    const first = join(libraryDir, 'mapped.bin');
+    const second = join(libraryDir, 'mapped-2.bin');
+    const size = 256 * 1024;
+    const editOffset = 64 * 1024 + 7;
+    const original1 = Buffer.alloc(size, 0x41);
+    const original2 = Buffer.alloc(16, 0x42);
+    const replacement1 = Buffer.alloc(size, 0x51);
+    const replacement2 = Buffer.alloc(16, 0x52);
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+
+    const py = spawn('python3', ['-u', '-c', [
+      'import mmap, os, sys',
+      'fd = os.open(sys.argv[1], os.O_RDWR)',
+      'buf = mmap.mmap(fd, int(sys.argv[2]), mmap.MAP_SHARED)',
+      'off = int(sys.argv[3])',
+      'buf[off] = 0x7a',
+      'print("ready", flush=True)',
+      'sys.stdin.readline()',
+      'buf[off] = 0xfe',
+      'print("edited", flush=True)',
+      'buf.close()',
+      'os.close(fd)',
+    ].join('; '), first, String(size), String(editOffset)], { stdio: ['pipe', 'pipe', 'inherit'] });
+
+    const waitLine = (expected) => new Promise((resolve, reject) => {
+      let text = '';
+      const onData = (chunk) => {
+        text += chunk.toString('utf8');
+        if (text.includes(expected)) {
+          py.stdout.off('data', onData);
+          resolve();
+        }
+      };
+      py.stdout.on('data', onData);
+      py.once('exit', code => reject(new Error('python3 exited early: ' + code)));
+    });
+
+    try {
+      await waitLine('ready');
+      await delay(50);
+      const beforeEdit = await fs.lstat(first, { bigint: true });
+
+      let edited = false;
+      ${FD_BUDGET_HELPERS}
+      const fd = installFdBudget(5, configPath, {
+        afterOpen(target, handle) {
+          if (typeof target === 'string' && target.endsWith('0.old')) {
+            const realRead = handle.read.bind(handle);
+            handle.read = async (buffer, offset, length, position) => {
+              if (!edited && position === 0 && length > 1) {
+                edited = true;
+                py.stdin.write('go\\n');
+                await waitLine('edited');
+              }
+              return realRead(buffer, offset, length, position);
+            };
+          }
+        },
+      });
+
+      const writer = new LibraryWriter(location, undefined, {
+        OPENTV_TEST_MODE: '1',
+        OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+      });
+      await writer.run(async () => {
+        fd.setTrack(true);
+        try {
+          await assert.rejects(
+            saveLocalMedia({
+              model: 'mock',
+              outputs: [
+                { mimeType: 'image/png', buffer: replacement1 },
+                { mimeType: 'image/png', buffer: replacement2 },
+              ],
+            }, first),
+            error => {
+              assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save|destination changed/i);
+              assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
+              return true;
+            },
+          );
+        } finally {
+          fd.setTrack(false);
+        }
+      });
+      const afterEdit = await fs.lstat(first, { bigint: true });
+      assert.equal(afterEdit.size, beforeEdit.size);
+      assert.equal(edited, true);
+      assert.equal(fd.openFds, 0);
+      const expected1 = Buffer.from(original1);
+      expected1[editOffset] = 0xfe;
+      assert.deepEqual(await readFile(first), expected1);
+      assert.deepEqual(await readFile(second), original2);
+      assert.ok((await readdir(locksDir)).length > 0);
+    } finally {
+      py.kill();
+    }
   `;
   await run(process.execPath, [
     '--experimental-strip-types',
@@ -901,77 +1227,8 @@ test('saveLocalMedia with a configured LibraryWriter saves and rolls back two ne
       overriddenByEnv: false,
     };
 
-    let openFds = 0;
-    const budget = 2;
-    let trackBudget = false;
-
-    const realCreateServer = net.createServer;
-    mock.method(net, 'createServer', function(...args) {
-      const server = realCreateServer.apply(this, args);
-      const realListen = server.listen.bind(server);
-      const realClose = server.close.bind(server);
-      let listening = false;
-      server.listen = function(...listenArgs) {
-        if (trackBudget && openFds >= budget) {
-          queueMicrotask(() => {
-            server.emit('error', Object.assign(new Error('too many open files'), { code: 'EMFILE' }));
-          });
-          return server;
-        }
-        const cb = typeof listenArgs.at(-1) === 'function' ? listenArgs.pop() : undefined;
-        return realListen(...listenArgs, () => {
-          listening = true;
-          openFds += 1;
-          cb?.();
-        });
-      };
-      server.close = function(cb) {
-        return realClose(err => {
-          if (listening) {
-            listening = false;
-            openFds -= 1;
-          }
-          cb?.(err);
-        });
-      };
-      return server;
-    });
-
-    const realOpen = fs.open;
-    mock.method(fs, 'open', async function(target, flags, ...rest) {
-      if (trackBudget && openFds >= budget) {
-        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
-      }
-      openFds += 1;
-      try {
-        const handle = await realOpen.call(this, target, flags, ...rest);
-        const realClose = handle.close.bind(handle);
-        let closed = false;
-        handle.close = async () => {
-          try {
-            return await realClose();
-          } finally {
-            if (!closed) {
-              closed = true;
-              openFds -= 1;
-            }
-          }
-        };
-        return handle;
-      } catch (error) {
-        openFds -= 1;
-        throw error;
-      }
-    });
-
-    const realReadFileSync = fsSync.readFileSync;
-    mock.method(fsSync, 'readFileSync', function(target, ...rest) {
-      if (trackBudget && target === configPath && openFds >= budget) {
-        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
-      }
-      return realReadFileSync.call(this, target, ...rest);
-    });
-    syncBuiltinESMExports();
+    ${FD_BUDGET_HELPERS}
+    const fd = installFdBudget(2, configPath);
 
     const writer = new LibraryWriter(location, undefined, {
       OPENTV_TEST_MODE: '1',
@@ -984,7 +1241,7 @@ test('saveLocalMedia with a configured LibraryWriter saves and rolls back two ne
     const next1 = Buffer.from('new-file-contents-1');
     const next2 = Buffer.from('new-file-contents-2');
     await writer.run(async () => {
-      trackBudget = true;
+      fd.setTrack(true);
       try {
         await saveLocalMedia({
           model: 'mock',
@@ -994,10 +1251,10 @@ test('saveLocalMedia with a configured LibraryWriter saves and rolls back two ne
           ],
         }, first);
       } finally {
-        trackBudget = false;
+        fd.setTrack(false);
       }
     });
-    assert.equal(openFds, 0);
+    assert.equal(fd.openFds, 0);
     assert.deepEqual(await readFile(first), next1);
     assert.deepEqual(await readFile(second), next2);
 
@@ -1013,7 +1270,7 @@ test('saveLocalMedia with a configured LibraryWriter saves and rolls back two ne
     });
     syncBuiltinESMExports();
     await writer.run(async () => {
-      trackBudget = true;
+      fd.setTrack(true);
       try {
         await assert.rejects(
           saveLocalMedia({
@@ -1030,12 +1287,12 @@ test('saveLocalMedia with a configured LibraryWriter saves and rolls back two ne
           },
         );
       } finally {
-        trackBudget = false;
+        fd.setTrack(false);
         renameMock.mock.restore();
         syncBuiltinESMExports();
       }
     });
-    assert.equal(openFds, 0);
+    assert.equal(fd.openFds, 0);
     assert.deepEqual((await readdir(libraryDir)).sort(), ['fresh-2.png', 'fresh.png']);
     assert.ok((await readdir(locksDir)).length > 0);
   `;
