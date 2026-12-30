@@ -1541,6 +1541,8 @@ export class WorkflowExecutor {
         ? await ffmpegMedia.alignSequentialAudioTracks(
             clipsForTiming,
             rawAudioTracks,
+            signal,
+            { keepClipAudio: node.data.keepClipAudio },
           )
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];
@@ -2952,7 +2954,9 @@ export class WorkflowExecutor {
         const sourceProbes = new Map<string, MediaProbeResult>();
         const subtitlesSrt =
           upstream.shots.length > 0
-            ? await buildEditorSrt(upstream.shots, clips, controller.signal, sourceProbes)
+            ? await buildEditorSrt(upstream.shots, clips, controller.signal, sourceProbes, {
+                keepClipAudio: effectiveNode.data.keepClipAudio ?? true,
+              })
             : undefined;
 
         const stitched = await ffmpegMedia.stitchClips({
