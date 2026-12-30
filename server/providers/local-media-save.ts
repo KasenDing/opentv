@@ -436,11 +436,11 @@ async function updateExisting(
         await writeChk(buf, 0, off => Math.max(prevSize, off), n => { written = n; });
       }
       if (len < prevSize) {
-        if (bak && dstBuf && bakBuf && !await sliceMatches(fd, bak, len, prevSize, dstBuf, bakBuf)) {
-          if (written > 0) mismatch = true;
-          throw new Error(EDITED);
-        }
-        await assertSize(fd, big, Math.max(prevSize, written));
+        const fail = (msg = EDITED) => { if (written > 0) mismatch = true; throw new Error(msg); };
+        const tail = await statOf(fd, big);
+        if (Number(tail.size) !== Math.max(prevSize, written)) fail();
+        if (bak && dstBuf && bakBuf && (!await sliceMatches(fd, bak, len, prevSize, dstBuf, bakBuf) || !sameFileState(await statOf(fd, big), tail))) fail();
+        if (!sameFileState(await existing(file.target), tail)) fail(DEST_CHANGED);
         await fd.truncate(len);
         truncated = true;
       } else {
