@@ -975,75 +975,55 @@ export async function alignSequentialAudioTracks(
   signal?: AbortSignal,
   options?: { keepClipAudio?: boolean },
 ): Promise<StitchAudioInput[]> {
-  if (tracks.length === 0) return [];
-  const keepClipAudio = options?.keepClipAudio ?? true;
-  const hasTransitions = clips.some((clip, i) => i > 0 && Boolean(incomingTransition(clip.transitionIn)));
-  const clipStartTimes: number[] = [];
-  let cursor = 0;
-  let lastVideoEnd = 0;
-  for (const clip of clips) {
+  if (!tracks.length) return [];
+  const keep = options?.keepClipAudio ?? true;
+  const hasTr = clips.some((c, i) => i > 0 && Boolean(incomingTransition(c.transitionIn)));
+  const starts: number[] = [];
+  let cursor = 0, endPic = 0;
+  for (const c of clips) {
     signal?.throwIfAborted();
-    const startSec = Number(cursor.toFixed(3));
-    clipStartTimes.push(startSec);
-    let videoDur: number;
-    let advanceDur: number;
-    if (IMAGE_EXTENSIONS.has(path.extname(clip.path).toLowerCase())) {
-      videoDur = Math.max(0.5, clip.durationSec && clip.durationSec > 0 ? clip.durationSec : 3);
-      advanceDur = videoDur;
+    const s = Number(cursor.toFixed(3));
+    starts.push(s);
+    let vDur: number, adv: number;
+    if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) {
+      vDur = adv = Math.max(0.5, c.durationSec && c.durationSec > 0 ? c.durationSec : 3);
     } else {
-      const speed = clip.speed !== undefined && Number.isFinite(clip.speed)
-        ? Math.max(0.5, Math.min(2.0, clip.speed))
-        : 1;
-      const trimStart = Math.max(0, clip.trimStartSec ?? 0);
-      const hasTrimRange = clip.trimEndSec !== undefined && clip.trimEndSec > 0;
-      const trimSourceDur = hasTrimRange ? Math.max(0.2, clip.trimEndSec! - (clip.trimStartSec ?? 0)) : undefined;
-      const requested = trimSourceDur !== undefined
-        ? trimSourceDur / speed
-        : clip.durationSec && clip.durationSec > 0 ? clip.durationSec : undefined;
-      let resolvedVideo: number | undefined;
-      let resolvedAdvance: number | undefined;
+      const spd = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
+      const t0 = Math.max(0, c.trimStartSec ?? 0);
+      const tSrc = c.trimEndSec !== undefined && c.trimEndSec > 0 ? Math.max(0.2, c.trimEndSec - (c.trimStartSec ?? 0)) : undefined;
+      const req = tSrc !== undefined ? tSrc / spd : c.durationSec && c.durationSec > 0 ? c.durationSec : undefined;
+      let resV: number | undefined, resA: number | undefined;
       try {
-        const probe = await ffmpegMedia.probeMedia(clip.path, signal);
-        const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
-        const pictureDur = probe.videoDurationSec && probe.videoDurationSec > 0
-          ? probe.videoDurationSec
-          : probe.durationSec;
-        if (pictureDur > 0) {
-          const videoEnd = pictureDur + (probe.videoStartSec ?? 0);
-          const availableVideo = Math.max(0, videoEnd - trimStart) / speed;
-          resolvedVideo = Math.min(availableVideo, requested ?? Infinity);
-          if (useOriginalAudio && !hasTransitions && probe.durationSec > 0) {
-            const availableContainer = Math.max(0, probe.durationSec - trimStart) / speed;
-            const containerDur = Math.min(availableContainer, requested ?? Infinity);
-            // Trimmed clips with retained audio clone the last frame to cover the audio tail;
-            // untrimmed clips end their video stream early while concat advances past the audio tail.
-            if (trimSourceDur !== undefined) resolvedVideo = Math.max(resolvedVideo, containerDur);
-            resolvedAdvance = Math.max(resolvedVideo, containerDur);
-          } else {
-            resolvedAdvance = resolvedVideo;
-          }
+        const p = await ffmpegMedia.probeMedia(c.path, signal);
+        const pic = p.videoDurationSec && p.videoDurationSec > 0 ? p.videoDurationSec : p.durationSec;
+        if (pic > 0) {
+          resV = Math.min(Math.max(0, pic + (p.videoStartSec ?? 0) - t0) / spd, req ?? Infinity);
+          if (keep && p.hasAudio && c.muted !== true && !hasTr && p.durationSec > 0) {
+            const cDur = Math.min(Math.max(0, p.durationSec - t0) / spd, req ?? Infinity);
+            if (tSrc !== undefined) resV = Math.max(resV, cDur);
+            resA = Math.max(resV, cDur);
+          } else resA = resV;
         }
       } catch {
         signal?.throwIfAborted();
       }
-      videoDur = resolvedVideo ?? requested ?? 5;
-      advanceDur = resolvedAdvance ?? videoDur;
+      vDur = resV ?? req ?? 5;
+      adv = resA ?? vDur;
     }
-    lastVideoEnd = startSec + videoDur;
-    cursor += advanceDur;
+    endPic = s + vDur;
+    cursor += adv;
   }
-  const totalClipSec = clips.length > 0 ? Number(lastVideoEnd.toFixed(3)) : 0;
-  const voiceDurs = new Map<number, number>();
+  const durs = new Map<number, number>();
   for (let i = 0; i < tracks.length; i++) {
-    const track = tracks[i];
-    if (track.startSec !== undefined || track.role === 'bgm' || track.role === 'sfx') continue;
+    const t = tracks[i];
+    if (t.startSec !== undefined || t.role === 'bgm' || t.role === 'sfx') continue;
     signal?.throwIfAborted();
-    let audioDur = 3;
-    try { const probe = await ffmpegMedia.probeMedia(track.path, signal); if (probe.durationSec > 0) audioDur = probe.durationSec; }
-    catch { signal?.throwIfAborted(); /* Keep default duration fallback */ }
-    voiceDurs.set(i, audioDur);
+    let d = 3;
+    try { const p = await ffmpegMedia.probeMedia(t.path, signal); if (p.durationSec > 0) d = p.durationSec; }
+    catch { signal?.throwIfAborted(); }
+    durs.set(i, d);
   }
-  return planSequentialAudioTimings(clipStartTimes, totalClipSec, tracks, voiceDurs);
+  return planSequentialAudioTimings(starts, clips.length ? Number(endPic.toFixed(3)) : 0, tracks, durs);
 }
 
 function ensureEvenDimension(n: number): number {

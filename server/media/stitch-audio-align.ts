@@ -1,224 +1,150 @@
 import type { StitchAudioInput } from './ffmpeg.ts';
 
-interface VoiceInterval {
-  start: number;
-  end: number;
-}
+interface Span { start: number; end: number }
 
-function computeSfxFallbacks(
-  clipStartTimes: readonly number[],
-  tracks: readonly StitchAudioInput[],
-  voiceSteps: ReadonlyMap<number, number>,
-): Map<number, number> {
-  const fallbacks = new Map<number, number>();
-  if (!tracks.some(track => track.role === 'sfx') || !tracks.some(track => track.origIndex !== undefined)) {
-    return fallbacks;
-  }
-  const byOrig = Array.from({ length: tracks.length }, (_, idx) => idx)
+function sfxFallbacksOf(starts: readonly number[], tracks: readonly StitchAudioInput[], steps: ReadonlyMap<number, number>) {
+  const fb = new Map<number, number>();
+  if (!tracks.some(t => t.role === 'sfx') || !tracks.some(t => t.origIndex !== undefined)) return fb;
+  const order = Array.from({ length: tracks.length }, (_, i) => i)
     .sort((a, b) => (tracks[a].origIndex ?? a) - (tracks[b].origIndex ?? b));
-  // Match main's pre-reorder bound-voice sort so fallback sfx tracks use the same voice cursor.
-  const boundPositions: number[] = [];
-  const boundIndices: number[] = [];
-  for (let pos = 0; pos < byOrig.length; pos++) {
-    const track = tracks[byOrig[pos]];
-    if (track.startSec === undefined && track.role !== 'bgm' && track.role !== 'sfx' && track.clipIndex !== undefined) {
-      boundPositions.push(pos);
-      boundIndices.push(byOrig[pos]);
+  // Match main's pre-reorder bound-voice sort so fallback sfx tracks use the same cursor.
+  const bPos: number[] = [];
+  const bIdx: number[] = [];
+  for (let p = 0; p < order.length; p++) {
+    const t = tracks[order[p]];
+    if (t.startSec === undefined && t.role !== 'bgm' && t.role !== 'sfx' && t.clipIndex !== undefined) {
+      bPos.push(p);
+      bIdx.push(order[p]);
     }
   }
-  boundIndices.sort((a, b) => tracks[a].clipIndex! - tracks[b].clipIndex!);
-  for (let k = 0; k < boundPositions.length; k++) {
-    byOrig[boundPositions[k]] = boundIndices[k];
+  bIdx.sort((a, b) => tracks[a].clipIndex! - tracks[b].clipIndex!);
+  for (let k = 0; k < bPos.length; k++) order[bPos[k]] = bIdx[k];
+  let vIdx = 0;
+  let vSec = 0;
+  for (const i of order) {
+    const t = tracks[i];
+    if (t.startSec !== undefined || t.role === 'bgm') continue;
+    if (t.role === 'sfx') { fb.set(i, vSec); continue; }
+    const slot = (t.clipIndex !== undefined ? starts[t.clipIndex] : undefined) ?? starts[vIdx] ?? vSec;
+    vSec = Math.max(vSec, slot) + steps.get(i)!;
+    vIdx = t.clipIndex !== undefined ? Math.max(vIdx, t.clipIndex + 1) : vIdx + 1;
   }
-  let voiceIdx = 0;
-  let nextVoiceSec = 0;
-  for (const idx of byOrig) {
-    const track = tracks[idx];
-    if (track.startSec !== undefined || track.role === 'bgm') continue;
-    if (track.role === 'sfx') {
-      fallbacks.set(idx, nextVoiceSec);
-      continue;
-    }
-    const step = voiceSteps.get(idx)!;
-    const slot = (track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined)
-      ?? clipStartTimes[voiceIdx] ?? nextVoiceSec;
-    const startSec = Math.max(nextVoiceSec, slot);
-    nextVoiceSec = startSec + step;
-    voiceIdx = track.clipIndex !== undefined ? Math.max(voiceIdx, track.clipIndex + 1) : voiceIdx + 1;
-  }
-  return fallbacks;
+  return fb;
 }
 
 export function planSequentialAudioTimings(
-  clipStartTimes: readonly number[],
-  totalClipSec: number,
+  starts: readonly number[],
+  total: number,
   tracks: readonly StitchAudioInput[],
-  voiceDurs: ReadonlyMap<number, number>,
+  durs: ReadonlyMap<number, number>,
 ): StitchAudioInput[] {
-  const voiceSteps = new Map<number, number>();
-  for (const [idx, dur] of voiceDurs) voiceSteps.set(idx, Math.max(0.5, dur));
-  const sfxFallbacks = computeSfxFallbacks(clipStartTimes, tracks, voiceSteps);
+  const steps = new Map<number, number>();
+  for (const [i, d] of durs) steps.set(i, Math.max(0.5, d));
+  const fb = sfxFallbacksOf(starts, tracks, steps);
 
-  const shouldPackForReordered = (startIndex: number, nextClip: number, packedAt: number): boolean => {
-    let span = 0;
-    let runEnd = 0;
-    let runHasReordered = false;
-    let inRun = true;
-    let tCut = nextClip;
-    let tPack = packedAt;
-    let cutEnd = 0;
-    let packEnd = 0;
-    let anyReordered = false;
-    for (let j = startIndex; j < tracks.length; j++) {
-      const dur = voiceDurs.get(j);
-      if (dur === undefined) continue;
-      const step = voiceSteps.get(j)!;
-      if (j > startIndex && tracks[j].clipIndex !== undefined) {
+  const packReorder = (from: number, nextCut: number, packedAt: number) => {
+    let span = 0, runEnd = 0, runR = false, inRun = true;
+    let tCut = nextCut, tPack = packedAt, cutEnd = 0, packEnd = 0, anyR = false;
+    for (let j = from; j < tracks.length; j++) {
+      const d = durs.get(j);
+      if (d === undefined) continue;
+      const st = steps.get(j)!;
+      if (j > from && tracks[j].clipIndex !== undefined) {
         inRun = false;
-        const boundStart = clipStartTimes[tracks[j].clipIndex!];
-        if (boundStart !== undefined) {
-          tCut = Math.max(tCut, boundStart);
-          tPack = Math.max(tPack, boundStart);
-        }
+        const b = starts[tracks[j].clipIndex!];
+        if (b !== undefined) { tCut = Math.max(tCut, b); tPack = Math.max(tPack, b); }
       }
-      if (tracks[j].packIfTruncated) {
-        anyReordered = true;
-        if (inRun) runHasReordered = true;
-      }
-      if (inRun) {
-        runEnd = Math.max(runEnd, span + dur);
-        span += step;
-      }
-      cutEnd = Math.max(cutEnd, tCut + dur);
-      tCut += step;
-      packEnd = Math.max(packEnd, tPack + dur);
-      tPack += step;
+      if (tracks[j].packIfTruncated) { anyR = true; if (inRun) runR = true; }
+      if (inRun) { runEnd = Math.max(runEnd, span + d); span += st; }
+      cutEnd = Math.max(cutEnd, tCut + d);
+      tCut += st;
+      packEnd = Math.max(packEnd, tPack + d);
+      tPack += st;
     }
-    return (runHasReordered && nextClip + runEnd > totalClipSec + 1e-6)
-      || (anyReordered && nextClip > packedAt + 1e-6 && cutEnd > totalClipSec + 1e-6 && packEnd < cutEnd - 1e-6);
+    return (runR && nextCut + runEnd > total + 1e-6)
+      || (anyR && nextCut > packedAt + 1e-6 && cutEnd > total + 1e-6 && packEnd < cutEnd - 1e-6);
   };
 
-  const remainingVoiceEnd = (startIndex: number, startAt: number): number => {
-    let cursor = startAt;
-    let maxEnd = 0;
-    for (let j = startIndex; j < tracks.length; j++) {
-      const dur = voiceDurs.get(j);
-      if (dur === undefined) continue;
-      if (j > startIndex && tracks[j].clipIndex !== undefined) {
-        const boundStart = clipStartTimes[tracks[j].clipIndex!];
-        if (boundStart !== undefined) cursor = Math.max(cursor, boundStart);
+  const remEnd = (from: number, at: number) => {
+    let c = at, max = 0;
+    for (let j = from; j < tracks.length; j++) {
+      const d = durs.get(j);
+      if (d === undefined) continue;
+      if (j > from && tracks[j].clipIndex !== undefined) {
+        const b = starts[tracks[j].clipIndex!];
+        if (b !== undefined) c = Math.max(c, b);
       }
-      maxEnd = Math.max(maxEnd, cursor + dur);
-      cursor += voiceSteps.get(j)!;
+      max = Math.max(max, c + d);
+      c += steps.get(j)!;
     }
-    return maxEnd;
+    return max;
   };
 
-  const runPass = (compactEarlierStandalone: boolean): StitchAudioInput[] => {
-    const occupiedVoices: VoiceInterval[] = [];
-    let minEarlierGapCursor = 0;
-    const findEarlierGap = (dur: number, beforeSec: number): number | undefined => {
-      const sorted = [...occupiedVoices].sort((a, b) => a.start - b.start);
-      let cursorSec = minEarlierGapCursor;
-      for (const seg of sorted) {
-        if (seg.start >= beforeSec) break;
-        if (seg.start > cursorSec && cursorSec + dur <= seg.start + 1e-6 && cursorSec + dur <= totalClipSec + 1e-6) {
-          return cursorSec;
-        }
-        if (seg.end > cursorSec) cursorSec = seg.end;
+  const runPass = (compact: boolean): StitchAudioInput[] => {
+    const occ: Span[] = [];
+    let minGap = 0;
+    const findGap = (d: number, before: number) => {
+      let c = minGap;
+      for (const s of [...occ].sort((a, b) => a.start - b.start)) {
+        if (s.start >= before) break;
+        if (s.start > c && c + d <= s.start + 1e-6 && c + d <= total + 1e-6) return c;
+        if (s.end > c) c = s.end;
       }
-      if (beforeSec > cursorSec && cursorSec + dur <= beforeSec + 1e-6 && cursorSec + dur <= totalClipSec + 1e-6) {
-        return cursorSec;
-      }
-      return undefined;
+      return before > c && c + d <= before + 1e-6 && c + d <= total + 1e-6 ? c : undefined;
     };
 
-    let voiceoverIdx = 0;
-    let nextVoiceoverSec = 0;
-    let sfxIdx = 0;
-    const aligned: StitchAudioInput[] = [];
+    let vIdx = 0, vSec = 0, sIdx = 0;
+    const out: StitchAudioInput[] = [];
     for (let i = 0; i < tracks.length; i++) {
-      const track = tracks[i];
-      if (track.startSec !== undefined) {
-        aligned.push(track);
+      const t = tracks[i];
+      if (t.startSec !== undefined) { out.push(t); continue; }
+      if (t.role === 'bgm') { out.push({ ...t, startSec: 0, volume: t.volume ?? 0.25, loop: t.loop ?? true }); continue; }
+      if (t.role === 'sfx') {
+        const s = (t.clipIndex !== undefined ? starts[t.clipIndex] : undefined) ?? starts[sIdx] ?? fb.get(i) ?? vSec;
+        sIdx = t.clipIndex !== undefined ? Math.max(sIdx, t.clipIndex + 1) : sIdx + 1;
+        out.push({ ...t, startSec: Number(s.toFixed(3)), volume: t.volume ?? 0.8 });
         continue;
       }
-      if (track.role === 'bgm') {
-        aligned.push({ ...track, startSec: 0, volume: track.volume ?? 0.25, loop: track.loop ?? true });
-        continue;
+      const d = durs.get(i)!, st = steps.get(i)!;
+      const comp = compact && Boolean(t.standalone) && !t.allowEarlierGap && t.clipIndex === undefined;
+      let ci = t.clipIndex;
+      if (ci === undefined && !comp && t.preferredClipIndex !== undefined) {
+        const p = starts[t.preferredClipIndex];
+        const lim = t.fitBeforeClipIndex !== undefined ? starts[t.fitBeforeClipIndex] : undefined;
+        if (p !== undefined && (lim === undefined || Math.max(vSec, p) + st <= lim + 1e-6)) ci = t.preferredClipIndex;
       }
-      if (track.role === 'sfx') {
-        const startSec = (track.clipIndex !== undefined ? clipStartTimes[track.clipIndex] : undefined)
-          ?? clipStartTimes[sfxIdx] ?? sfxFallbacks.get(i) ?? nextVoiceoverSec;
-        sfxIdx = track.clipIndex !== undefined ? Math.max(sfxIdx, track.clipIndex + 1) : sfxIdx + 1;
-        aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 0.8 });
-        continue;
+      const next = starts[vIdx];
+      const pack = comp || (ci === undefined && next !== undefined && (Boolean(t.packBeforeNextClip) || packReorder(i, next, vSec)));
+      let s = Math.max(vSec, pack ? vSec : (ci !== undefined ? starts[ci] : undefined) ?? next ?? vSec);
+      let early = false;
+      if ((comp || (t.allowEarlierGap && remEnd(i, s) > total + 1e-6)) && ci === undefined) {
+        const g = findGap(d, s);
+        if (g !== undefined) { s = g; early = true; occ.push({ start: g, end: g + st }); minGap = g + st; }
       }
-      const dur = voiceDurs.get(i)!;
-      const step = voiceSteps.get(i)!;
-      const compactThis = compactEarlierStandalone
-        && Boolean(track.standalone)
-        && !track.allowEarlierGap
-        && track.clipIndex === undefined;
-      let clipIdx = track.clipIndex;
-      if (clipIdx === undefined && !compactThis && track.preferredClipIndex !== undefined) {
-        const pref = clipStartTimes[track.preferredClipIndex];
-        const limit = track.fitBeforeClipIndex !== undefined ? clipStartTimes[track.fitBeforeClipIndex] : undefined;
-        if (pref !== undefined && (limit === undefined || Math.max(nextVoiceoverSec, pref) + step <= limit + 1e-6)) {
-          clipIdx = track.preferredClipIndex;
-        }
+      if (!early) {
+        occ.push({ start: s, end: s + st });
+        vSec = s + st;
+        if (!pack) vIdx = ci !== undefined ? Math.max(vIdx, ci + 1) : vIdx + 1;
       }
-      const nextClip = clipStartTimes[voiceoverIdx];
-      const pack = compactThis || (clipIdx === undefined && nextClip !== undefined
-        && (Boolean(track.packBeforeNextClip) || shouldPackForReordered(i, nextClip, nextVoiceoverSec)));
-      const slotStart = pack
-        ? nextVoiceoverSec
-        : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
-      let startSec = Math.max(nextVoiceoverSec, slotStart);
-      let placedEarlier = false;
-      if ((compactThis || (track.allowEarlierGap && remainingVoiceEnd(i, startSec) > totalClipSec + 1e-6))
-        && clipIdx === undefined) {
-        const gapStart = findEarlierGap(dur, startSec);
-        if (gapStart !== undefined) {
-          startSec = gapStart;
-          placedEarlier = true;
-          occupiedVoices.push({ start: gapStart, end: gapStart + step });
-          minEarlierGapCursor = gapStart + step;
-        }
-      }
-      if (!placedEarlier) {
-        occupiedVoices.push({ start: startSec, end: startSec + step });
-        nextVoiceoverSec = startSec + step;
-        if (!pack) voiceoverIdx = clipIdx !== undefined ? Math.max(voiceoverIdx, clipIdx + 1) : voiceoverIdx + 1;
-      }
-      if (track.standalone || track.allowEarlierGap) {
-        minEarlierGapCursor = Math.max(minEarlierGapCursor, startSec + step);
-      }
-      aligned.push({ ...track, startSec: Number(startSec.toFixed(3)), volume: track.volume ?? 1.0 });
+      if (t.standalone || t.allowEarlierGap) minGap = Math.max(minGap, s + st);
+      out.push({ ...t, startSec: Number(s.toFixed(3)), volume: t.volume ?? 1.0 });
     }
-    return aligned;
+    return out;
   };
 
-  const scorePass = (aligned: readonly StitchAudioInput[]) => {
-    let allFit = true;
-    let droppedCount = 0;
-    let audibleSec = 0;
-    for (const [idx, dur] of voiceDurs) {
-      const startSec = aligned[idx].startSec ?? 0;
-      if (startSec + dur > totalClipSec + 1e-6) allFit = false;
-      if (startSec >= totalClipSec - 1e-6) droppedCount++;
-      audibleSec += Math.max(0, Math.min(startSec + dur, totalClipSec) - Math.min(startSec, totalClipSec));
+  const score = (res: readonly StitchAudioInput[]) => {
+    let fit = true, drops = 0, aud = 0;
+    for (const [i, d] of durs) {
+      const s = res[i].startSec ?? 0;
+      if (s + d > total + 1e-6) fit = false;
+      if (s >= total - 1e-6) drops++;
+      aud += Math.max(0, Math.min(s + d, total) - Math.min(s, total));
     }
-    return { allFit, droppedCount, audibleSec };
+    return { fit, drops, aud };
   };
 
-  const pass1 = runPass(false);
-  const s1 = scorePass(pass1);
-  if (s1.allFit || !tracks.some(t => t.allowEarlierGap || t.packBeforeNextClip)) return pass1;
-  const pass2 = runPass(true);
-  const s2 = scorePass(pass2);
-  if (s2.droppedCount < s1.droppedCount || (s2.droppedCount === s1.droppedCount && s2.audibleSec > s1.audibleSec + 1e-6)) {
-    return pass2;
-  }
-  return pass1;
+  const p1 = runPass(false), s1 = score(p1);
+  if (s1.fit || !tracks.some(t => t.allowEarlierGap || t.packBeforeNextClip)) return p1;
+  const p2 = runPass(true), s2 = score(p2);
+  return s2.drops < s1.drops || (s2.drops === s1.drops && s2.aud > s1.aud + 1e-6) ? p2 : p1;
 }
