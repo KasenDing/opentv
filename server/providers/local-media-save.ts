@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { access, chmod, readlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -132,9 +133,46 @@ async function readBackup(source: FileHandle, start: number, end: number, visit:
   }
 }
 
+const HASH_CHUNK_BYTES = 64 * 1024;
 const ROLLBACK_CHUNK_BYTES = 1024 * 1024;
 const ROLLBACK_FD_RETRIES = 20;
 const ROLLBACK_FD_RETRY_MS = 15;
+
+async function hashFile(filePath: string, expectedSize: number): Promise<Buffer> {
+  const handle = await open(filePath, 'r');
+  try {
+    if ((await handle.stat()).size !== expectedSize) throw new Error('The file backup changed size.');
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(Math.min(Math.max(expectedSize, 1), HASH_CHUNK_BYTES));
+    let position = 0;
+    while (position < expectedSize) {
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, expectedSize - position), position);
+      if (!bytesRead) throw new Error('The file backup ended early.');
+      hash.update(chunk.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    if ((await handle.read(chunk, 0, 1, expectedSize)).bytesRead) throw new Error('The file backup changed size.');
+    return hash.digest();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function verifyHandleHash(handle: FileHandle, expectedSize: number, expectedHash: Buffer): Promise<void> {
+  const hash = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(Math.min(Math.max(expectedSize, 1), HASH_CHUNK_BYTES));
+  let position = 0;
+  while (position < expectedSize) {
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, expectedSize - position), position);
+    if (!bytesRead) throw new Error('The file was edited during the save.');
+    hash.update(chunk.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  const extra = await handle.read(chunk, 0, 1, expectedSize);
+  if (extra.bytesRead || !hash.digest().equals(expectedHash)) {
+    throw new Error('The file was edited during the save.');
+  }
+}
 
 function isFdExhausted(error: unknown) {
   const code = (error as NodeJS.ErrnoException)?.code;
@@ -178,6 +216,7 @@ async function withExisting(
   openTarget: (file: string, flags: string) => Promise<FileHandle> = open,
   checkLibrary: () => Promise<boolean> | void = assertActiveLibrary,
   savedPath?: string,
+  originalHash?: Buffer,
 ) {
   const handle = await openTarget(target, 'r+');
   try {
@@ -199,6 +238,10 @@ async function withExisting(
     const checked = checkLibrary();
     if (checked && await checked) {
       await verifyDestination();
+      if (originalHash) {
+        await verifyHandleHash(handle, expected.size, originalHash);
+        await verifyDestination();
+      }
     }
     await write(handle);
   } finally {
@@ -271,6 +314,7 @@ async function updateExisting(
   backup: string,
   undo: Undo[],
   checkLibrary: () => Promise<boolean> | void = assertActiveLibrary,
+  originalHash?: Buffer,
 ) {
   let written = 0;
   let truncated = false;
@@ -352,7 +396,7 @@ async function updateExisting(
       after = await handle.stat();
     }
     await guards(file.target, after).beforeRename();
-  }, open, checkLibrary, file.savedPath);
+  }, open, checkLibrary, file.savedPath, originalHash);
 }
 
 function undoNewFile(file: Destination, next: string, staged: Stats) {
@@ -435,7 +479,8 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
           await chmod(backup, 0o600);
         }
         await access(backup, constants.R_OK);
-        files.push({ ...output, previous, backup });
+        const originalHash = await hashFile(backup, previous.size);
+        files.push({ ...output, previous, backup, originalHash });
       } else {
         const next = path.join(stage, String(i));
         await writeFile(next, output.buffer, { flag: 'wx' });
@@ -493,9 +538,9 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
         };
         if (file.previous) {
           await beforeRename();
-          await updateExisting(file, file.previous, file.backup, undo, checkActiveLibrary);
+          await updateExisting(file, file.previous, file.backup, undo, checkActiveLibrary, file.originalHash);
         } else {
-          await renameWithRetry(file.next, file.target, { ...check, beforeRename });
+          await renameWithRetry(file.next, file.target, { ...check, assertLocked: checkActiveLibrary, beforeRename });
           undo.push(() => undoNewFile(file, file.next, file.staged));
         }
       }
