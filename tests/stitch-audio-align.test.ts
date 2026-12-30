@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { orderStitchAudioTracks, type StitchOrderableAudioTrack } from '../shared/stitch-sources.ts';
-import { buildEditorSrt, ffmpegMedia, type MediaProbeResult, type StitchAudioInput, type StitchClipInput } from '../server/media/ffmpeg.ts';
+import type { CanvasNode } from '../shared/types.ts';
+import { buildEditorSrt, ffmpegMedia, parsePacketEnd, streamDurationSec, type MediaProbeResult, type StitchAudioInput, type StitchClipInput } from '../server/media/ffmpeg.ts';
 import { planSequentialAudioTimings } from '../server/media/stitch-audio-align.ts';
+import { ProjectStore } from '../server/projects/store.ts';
+import { WorkflowExecutor } from '../server/workflows/executor.ts';
+import { makeValidWav, VALID_MP4_BUFFER } from './fixtures/media.ts';
 
 interface Spec extends StitchOrderableAudioTrack {
   id: string;
@@ -501,5 +507,131 @@ describe('alignSequentialAudioTracks effective picture duration and shot boundar
       ),
       /cancelled/,
     );
+  });
+
+  it('parses stream duration tags and packet end timestamps for MKV/WebM fallbacks', () => {
+    assert.equal(streamDurationSec({ duration: '2.5' }), 2.5);
+    assert.equal(streamDurationSec({ duration: 'N/A', tags: { DURATION: '00:00:02.000000000' } }), 2);
+    assert.equal(streamDurationSec({ tags: { duration: '00:01:02.350' } }), 62.35);
+    assert.equal(streamDurationSec({ duration: '0', tags: { Duration: '00:00:00.000' } }), undefined);
+    assert.equal(streamDurationSec({ tags: { DURATION: 'invalid' } }), undefined);
+
+    // Empty pts_time must fall back to dts_time rather than coercing "" to 0.
+    assert.equal(parsePacketEnd('0.000,0.000,0.041\n,1.958,0.042\n'), 2);
+    assert.equal(parsePacketEnd('0.040,0.040,0.040\n2.000,2.000,0.040\n', 0.04), 2);
+    assert.equal(parsePacketEnd('0.500,0.500,\n1.000,1.000,\n'), 1);
+    assert.equal(parsePacketEnd('N/A,N/A,N/A\n'), undefined);
+  });
+
+  it('keeps unused secondary audio streams out of alignment and captions while handling MKV/WebM longer audio', async t => {
+    const probes = new Map<string, MediaProbeResult>([
+      ['c1-multi-4s.mp4', { durationSec: 4, videoDurationSec: 1, audioDurationSec: 1, videoStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c1-multi-2s.mkv', { durationSec: 2, videoDurationSec: 1, audioDurationSec: 1, videoStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c2-2s.mp4', { durationSec: 2, videoDurationSec: 2, videoStartSec: 0, width: 160, height: 90, hasAudio: false, hasVideo: true }],
+      ['c2-3s.mkv', { durationSec: 3, videoDurationSec: 2, audioDurationSec: 3, videoStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c2-tail.webm', { durationSec: 2.35, videoDurationSec: 2, audioDurationSec: 2.35, videoStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['X.wav', { durationSec: 1, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+      ['A.wav', { durationSec: 1, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+      ['Y.wav', { durationSec: 1, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+      ['Y-short.wav', { durationSec: 0.32, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+    ]);
+    t.mock.method(ffmpegMedia, 'probeMedia', async (file: string) => {
+      const probe = probes.get(file) ?? probes.get(path.basename(file));
+      if (!probe) throw new Error(`unexpected probe: ${file}`);
+      return probe;
+    });
+
+    const shots = [{ dialogue: 'B', durationSec: 1 }, { dialogue: 'A', durationSec: 2 }];
+    for (const clip1 of ['c1-multi-4s.mp4', 'c1-multi-2s.mkv'] as const) {
+      for (const keepClipAudio of [true, false] as const) {
+        const aligned = await ffmpegMedia.alignSequentialAudioTracks(
+          [{ path: clip1 }, { path: 'c2-2s.mp4' }],
+          [{ path: 'A.wav', role: 'voiceover', clipIndex: 1 }],
+          undefined,
+          { keepClipAudio },
+        );
+        assert.equal(aligned[0].startSec, 1, `${clip1} keepClipAudio=${keepClipAudio}`);
+        const srt = await buildEditorSrt(shots, [{ path: clip1 }, { path: 'c2-2s.mp4' }], undefined, new Map(), { keepClipAudio });
+        assert.match(srt, /00:00:01,000 --> 00:00:02,850\nA/, `${clip1} srt keepClipAudio=${keepClipAudio}`);
+      }
+      // Trimmed clip with unused secondary audio also stays at 1 s instead of stretching to 4 s / 2 s.
+      const trimmed = await ffmpegMedia.alignSequentialAudioTracks(
+        [{ path: clip1, trimStartSec: 0, trimEndSec: 4 }, { path: 'c2-2s.mp4' }],
+        [{ path: 'A.wav', role: 'voiceover', clipIndex: 1 }],
+        undefined,
+        { keepClipAudio: true },
+      );
+      assert.equal(trimmed[0].startSec, 1, `${clip1} trimmed`);
+    }
+
+    for (const [clip2, yDur, yFile] of [['c2-3s.mkv', 1, 'Y.wav'], ['c2-tail.webm', 0.32, 'Y-short.wav']] as const) {
+      const tracks = makeTracks(yDur).map(tr => tr.path === 'Y.wav' ? { ...tr, path: yFile } : tr);
+      for (const keepClipAudio of [true, false] as const) {
+        const aligned = await ffmpegMedia.alignSequentialAudioTracks(
+          [{ path: 'c2-2s.mp4' }, { path: clip2 }],
+          tracks,
+          undefined,
+          { keepClipAudio },
+        );
+        assert.deepEqual(
+          aligned.map(tr => [tr.path.replace(/(-short)?\.wav$/, ''), tr.startSec]),
+          [['A', 2], ['X', 3], ['Y', 0]],
+          `${clip2} keepClipAudio=${keepClipAudio}`,
+        );
+      }
+    }
+  });
+
+  it('applies keepClipAudioOverride in resolveEditorStitchInputs while preserving node default when omitted', async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'align-editor-override-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const store = new ProjectStore(root);
+    const { project, canvas } = await store.createProject({ name: 'Override Test' });
+    const unexpected = () => assert.fail('must not invoke provider');
+    const executor = new WorkflowExecutor(store, {
+      generateText: unexpected, generateImage: unexpected, generateVideo: unexpected, generateAudio: unexpected,
+    });
+    await writeFile(path.join(project.rootDir, 'assets/videos/1.mp4'), VALID_MP4_BUFFER);
+    await writeFile(path.join(project.rootDir, 'assets/videos/2.mp4'), VALID_MP4_BUFFER);
+    await writeFile(path.join(project.rootDir, 'assets/audio/A.wav'), makeValidWav(0.7));
+    const c1 = await store.registerExistingAsset(project.id, 'assets/videos/1.mp4', { kind: 'video', category: 'video', name: '1.mp4', durationSec: 2, source: 'uploaded' });
+    const c2 = await store.registerExistingAsset(project.id, 'assets/videos/2.mp4', { kind: 'video', category: 'video', name: '2.mp4', durationSec: 2, source: 'uploaded' });
+    const aA = await store.registerExistingAsset(project.id, 'assets/audio/A.wav', { kind: 'audio', category: 'audio', name: 'A.wav', durationSec: 0.7, source: 'uploaded' });
+    const probes = new Map<string, MediaProbeResult>([
+      ['1.mp4', { durationSec: 2, videoDurationSec: 1, audioDurationSec: 2, videoStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['2.mp4', { durationSec: 2, videoDurationSec: 2, videoStartSec: 0, width: 160, height: 90, hasAudio: false, hasVideo: true }],
+      ['A.wav', { durationSec: 0.7, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+    ]);
+    t.mock.method(ffmpegMedia, 'probeMedia', async (file: string) => {
+      const probe = probes.get(path.basename(file));
+      if (!probe) throw new Error(`unexpected probe: ${file}`);
+      return probe;
+    });
+
+    const nodes: CanvasNode[] = [
+      { id: 'v1', type: 'video', position: { x: 0, y: 0 }, data: { nodeType: 'video', label: 'v1', status: 'completed', outputAssets: [c1] } },
+      { id: 'v2', type: 'video', position: { x: 300, y: 0 }, data: { nodeType: 'video', label: 'v2', status: 'completed', outputAssets: [c2] } },
+      { id: 'aA', type: 'audio', position: { x: 0, y: 200 }, data: { nodeType: 'audio', label: 'aA', status: 'completed', outputAssets: [aA] } },
+      {
+        id: 's0', type: 'script', position: { x: 0, y: 400 },
+        data: {
+          nodeType: 'script', label: 's0', status: 'completed',
+          scriptShots: [
+            { id: 'b', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 1, dialogue: 'B', videoNodeId: 'v1' },
+            { id: 'a', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'A', videoNodeId: 'v2', audioNodeId: 'aA' },
+          ],
+        },
+      },
+      { id: 'edit', type: 'editor', position: { x: 600, y: 0 }, data: { nodeType: 'editor', label: 'edit', status: 'idle', keepClipAudio: false } },
+    ];
+    const edges = ['v1', 'v2', 'aA', 's0'].map(source => ({ id: source, source, target: 'edit' }));
+    const saved = await store.updateCanvas(project.id, canvas.id, { nodes, edges });
+
+    const standalone = await executor.resolveEditorStitchInputs(project, saved, 'edit');
+    assert.equal(standalone.audioTracks[0].startSec, 1, 'standalone uses node.data.keepClipAudio=false');
+    const overrideFalse = await executor.resolveEditorStitchInputs(project, saved, 'edit', undefined, undefined, false);
+    assert.equal(overrideFalse.audioTracks[0].startSec, 1, 'override=false keeps 1 s');
+    const overrideTrue = await executor.resolveEditorStitchInputs(project, saved, 'edit', undefined, undefined, true);
+    assert.equal(overrideTrue.audioTracks[0].startSec, 2, 'override=true aligns to retained 2 s audio');
   });
 });

@@ -36,6 +36,7 @@ export interface MediaProbeResult {
   durationSec: number;
   /** The container can outlast the picture (for example, a longer audio track). */
   videoDurationSec?: number;
+  audioDurationSec?: number;
   videoStartSec?: number; // relative to the start of the file
   rotation?: number;
   width: number;
@@ -178,6 +179,23 @@ export function buildSrtFromShots(
   return buildSrtFromCues(cues);
 }
 
+function clipSpan(c: StitchClipInput, p: MediaProbeResult | undefined, keep: boolean, hasTr: boolean): [number, number] | undefined {
+  const s = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
+  const ts = c.trimStartSec ?? 0, t0 = Math.max(0, ts);
+  const tr = c.trimEndSec !== undefined && c.trimEndSec > 0 ? Math.max(0.2, c.trimEndSec - ts) : undefined;
+  const req = tr !== undefined ? tr / s : c.durationSec && c.durationSec > 0 ? c.durationSec : undefined;
+  const pic = p && (p.videoDurationSec && p.videoDurationSec > 0 ? p.videoDurationSec : p.durationSec);
+  if (!pic || !(pic > 0)) return req !== undefined ? [req, req] : undefined;
+  let v = Math.min(Math.max(0, pic + (p.videoStartSec ?? 0) - t0) / s, req ?? Infinity), a = v;
+  const ad = p.audioDurationSec && p.audioDurationSec > 0 ? p.audioDurationSec : p.durationSec;
+  if (keep && p.hasAudio && c.muted !== true && !hasTr && ad > 0) {
+    const cd = Math.min(Math.max(0, ad - t0) / s, req ?? Infinity);
+    if (tr !== undefined) v = Math.max(v, cd);
+    a = Math.max(v, cd);
+  }
+  return [v, a];
+}
+
 export async function buildEditorSrt(
   shots: Parameters<typeof buildSrtFromShots>[0],
   clips: StitchClipInput[],
@@ -185,40 +203,27 @@ export async function buildEditorSrt(
   sourceProbes = new Map<string, MediaProbeResult>(),
   options?: { keepClipAudio?: boolean },
 ): Promise<string> {
-  const hasTransitions = clips.some((clip, i) => i > 0 && Boolean(incomingTransition(clip.transitionIn)));
-  const durations: number[] = [];
-  for (const [index, clip] of clips.entries()) {
+  const hasTr = clips.some((c, i) => i > 0 && Boolean(incomingTransition(c.transitionIn)));
+  const durs: number[] = [];
+  for (const [i, c] of clips.entries()) {
     signal?.throwIfAborted();
-    if (clip.durationSec && clip.durationSec > 0) {
-      durations.push(clip.durationSec);
-    } else if (IMAGE_EXTENSIONS.has(path.extname(clip.path).toLowerCase())) {
-      durations.push(3);
-    } else {
-      const file = path.resolve(clip.path);
-      let probe = sourceProbes.get(file);
-      if (!probe) {
-        try {
-          probe = await ffmpegMedia.probeMedia(file, signal);
-        } catch {
-          // A transient failure here must not mask cancellation or skip the renderer's own checks.
-          signal?.throwIfAborted();
-        }
-      }
-      const useOriginalAudio = options?.keepClipAudio === true && Boolean(probe?.hasAudio) && clip.muted !== true;
-      const measured = useOriginalAudio && !hasTransitions
-        ? Math.max(probe?.videoDurationSec ?? 0, probe?.durationSec ?? 0)
-        : probe?.videoDurationSec ?? probe?.durationSec;
-      if (probe && measured && measured > 0) {
-        sourceProbes.set(file, probe);
-        durations.push(measured);
-      } else {
-        const fallback = shots[index]?.durationSec;
-        if (!fallback || fallback <= 0) throw new Error(`Cannot determine duration for subtitle clip ${index + 1}`);
-        durations.push(fallback);
-      }
+    if (c.durationSec && c.durationSec > 0) { durs.push(c.durationSec); continue; }
+    if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) { durs.push(3); continue; }
+    const f = path.resolve(c.path);
+    let p = sourceProbes.get(f);
+    if (!p) {
+      try { p = await ffmpegMedia.probeMedia(f, signal); }
+      catch { signal?.throwIfAborted(); }
+    }
+    const d = p && clipSpan(c, p, options?.keepClipAudio === true, hasTr);
+    if (p && d && d[1] > 0) { sourceProbes.set(f, p); durs.push(d[1]); }
+    else {
+      const fb = shots[i]?.durationSec;
+      if (!fb || fb <= 0) throw new Error(`Cannot determine duration for subtitle clip ${i + 1}`);
+      durs.push(fb);
     }
   }
-  return buildSrtFromShots(shots, durations);
+  return buildSrtFromShots(shots, durs);
 }
 
 type MediaBinaries = { ffmpeg?: string; ffprobe?: string };
@@ -269,70 +274,68 @@ function parseFrameRate(raw?: string): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+export function streamDurationSec(s?: { duration?: string; tags?: Record<string, string | undefined> }): number | undefined {
+  const n = Number(s?.duration);
+  if (n > 0 && Number.isFinite(n)) return n;
+  const m = s?.tags && Object.entries(s.tags).find(([k]) => /^duration$/i.test(k))?.[1]?.trim().match(/^(\d+):(\d+):(\d+(?:\.\d+)?)$/);
+  const d = m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0;
+  return d > 0 && Number.isFinite(d) ? d : undefined;
+}
+
+export function parsePacketEnd(csv: string, off = 0): number | undefined {
+  const p = (v?: string) => { const t = v?.trim(); return t && Number.isFinite(+t) ? +t : undefined; };
+  let m = -Infinity;
+  for (const l of csv.split(/\r?\n/)) {
+    const [a, b, c] = l.split(','), x = p(a) ?? p(b), d = p(c), e = x !== undefined ? x + (d && d > 0 ? d : 0) : -Infinity;
+    if (e > m) m = e;
+  }
+  const r = m - off;
+  return r > 0 && Number.isFinite(r) ? r : undefined;
+}
+
 export async function probeMedia(filePath: string, signal?: AbortSignal, allowedFormats?: string, ignoreCoverArt = false): Promise<MediaProbeResult> {
   const { ffprobe } = await resolveMediaBinaries();
-  if (!ffprobe) {
-    throw new Error('ffprobe binary not found; set FFPROBE_PATH or install ffmpeg');
-  }
-  const fileStat = await stat(filePath);
-  const ext = path.extname(filePath).toLowerCase();
-  // Scope the -f override to remakeFormats.image so animated WebP/GIF probing stays intact.
+  if (!ffprobe) throw new Error('ffprobe binary not found; set FFPROBE_PATH or install ffmpeg');
+  const st = await stat(filePath), ext = path.extname(filePath).toLowerCase();
   const demuxer = allowedFormats === remakeFormats.image ? await stillImageDemuxer(filePath) : undefined;
-  if (demuxer && !await hasCompleteStillImage(filePath, demuxer, fileStat.size, signal)) {
-    throw new Error('Incomplete or truncated image container');
-  }
-
-  const { stdout } = await execFileAsync(
-    ffprobe,
-    [
-      '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams',
-      ...(allowedFormats ? ['-protocol_whitelist', 'file', '-format_whitelist', allowedFormats] : []),
-      ...(demuxer ? ['-f', demuxer] : []),
-      filePath,
-    ],
-    { signal, timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
-  );
-
+  if (demuxer && !await hasCompleteStillImage(filePath, demuxer, st.size, signal)) throw new Error('Incomplete or truncated image container');
+  const tail = [
+    ...(allowedFormats ? ['-protocol_whitelist', 'file', '-format_whitelist', allowedFormats] : []),
+    ...(demuxer ? ['-f', demuxer] : []),
+    filePath,
+  ];
+  const opts = { signal, timeout: 15000, maxBuffer: 4 * 1024 * 1024 };
+  const { stdout } = await execFileAsync(ffprobe, ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', ...tail], opts);
   const parsed = JSON.parse(stdout) as {
     format?: { duration?: string; start_time?: string };
     streams?: Array<{
       codec_type?: string; codec_name?: string; start_time?: string;
-      side_data_list?: { rotation?: number }[];
-      width?: number; height?: number;
-      avg_frame_rate?: string;
-      disposition?: { attached_pic?: number };
-      r_frame_rate?: string;
-      duration?: string;
+      side_data_list?: { rotation?: number }[]; width?: number; height?: number;
+      avg_frame_rate?: string; disposition?: { attached_pic?: number }; r_frame_rate?: string;
+      duration?: string; tags?: Record<string, string | undefined>;
     }>;
   };
-
   const streams = parsed.streams ?? [];
-  const videoStream = streams.find((s) => s.codec_type === 'video' && (!ignoreCoverArt || s.disposition?.attached_pic !== 1));
-  const audioStream = streams.find((s) => s.codec_type === 'audio');
-
-  const rawDuration =
-    Number(parsed.format?.duration) ||
-    Number(videoStream?.duration) ||
-    Number(audioStream?.duration) ||
-    0;
-
-  const durationSec = !IMAGE_EXTENSIONS.has(ext) && !demuxer && Number.isFinite(rawDuration)
-    ? Number(rawDuration.toFixed(3))
-    : 0;
-
-  const videoDurationSec = Number(videoStream?.duration);
-  const rotation = videoStream?.side_data_list?.find(item => Number.isFinite(item.rotation))?.rotation;
+  const v = streams.find(s => s.codec_type === 'video' && (!ignoreCoverArt || s.disposition?.attached_pic !== 1));
+  const a = streams.find(s => s.codec_type === 'audio');
+  const img = IMAGE_EXTENSIONS.has(ext) || Boolean(demuxer);
+  const fs0 = Number(parsed.format?.start_time) || 0, vs0 = Number(v?.start_time);
+  const pEnd = async (sel: 'v:0' | 'a:0', off: number) => {
+    try { return parsePacketEnd((await execFileAsync(ffprobe, ['-v', 'quiet', '-select_streams', sel, '-show_entries', 'packet=pts_time,dts_time,duration_time', '-of', 'csv=p=0', ...tail], opts)).stdout, off); }
+    catch { signal?.throwIfAborted(); return undefined; }
+  };
+  const vDur = streamDurationSec(v) ?? (!img && v && v.disposition?.attached_pic !== 1 ? await pEnd('v:0', Number.isFinite(vs0) ? vs0 : 0) : undefined);
+  const aDur = streamDurationSec(a) ?? (!img && a && streams.filter(s => s.codec_type === 'audio').length > 1 ? await pEnd('a:0', fs0) : undefined);
+  const raw = Number(parsed.format?.duration) || Math.max(vDur ?? 0, aDur ?? 0);
+  const rot = v?.side_data_list?.find(item => Number.isFinite(item.rotation))?.rotation;
   return {
-    durationSec,
-    ...(Number.isFinite(videoDurationSec) && videoDurationSec > 0 ? { videoDurationSec,
-      videoStartSec: Number(videoStream?.start_time) - Number(parsed.format?.start_time) || 0 } : {}),
-    ...(rotation && { rotation }),
-    width: videoStream?.width ?? 0, height: videoStream?.height ?? 0,
-    hasAudio: Boolean(audioStream), hasVideo: Boolean(videoStream),
-    videoCodec: videoStream?.codec_name,
-    audioCodec: audioStream?.codec_name,
-    fps: parseFrameRate(videoStream?.avg_frame_rate ?? videoStream?.r_frame_rate),
-    sizeBytes: fileStat.size,
+    durationSec: !img && Number.isFinite(raw) ? Number(raw.toFixed(3)) : 0,
+    ...(vDur ? { videoDurationSec: vDur, videoStartSec: (vs0 - fs0) || 0 } : {}),
+    ...(aDur ? { audioDurationSec: aDur } : {}),
+    ...(rot && { rotation: rot }),
+    width: v?.width ?? 0, height: v?.height ?? 0, hasAudio: Boolean(a), hasVideo: Boolean(v),
+    videoCodec: v?.codec_name, audioCodec: a?.codec_name,
+    fps: parseFrameRate(v?.avg_frame_rate ?? v?.r_frame_rate), sizeBytes: st.size,
   };
 }
 
@@ -639,8 +642,10 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         : clip.durationSec && clip.durationSec > 0 ? clip.durationSec : undefined;
       const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
       // A trim can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
-      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions ? probe.durationSec
-        : (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
+      const end = Math.max(
+        trimSourceDur !== undefined && useOriginalAudio && !hasTransitions ? probe.audioDurationSec ?? probe.durationSec : 0,
+        (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0),
+      );
       const available = end - Math.max(0, clip.trimStartSec ?? 0);
       let seconds = Math.min(Math.max(0, available) / speed, requested ?? Infinity);
       let frames: number | undefined;
@@ -988,27 +993,10 @@ export async function alignSequentialAudioTracks(
     if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) {
       vDur = adv = Math.max(0.5, c.durationSec && c.durationSec > 0 ? c.durationSec : 3);
     } else {
-      const spd = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
-      const t0 = Math.max(0, c.trimStartSec ?? 0);
-      const tSrc = c.trimEndSec !== undefined && c.trimEndSec > 0 ? Math.max(0.2, c.trimEndSec - (c.trimStartSec ?? 0)) : undefined;
-      const req = tSrc !== undefined ? tSrc / spd : c.durationSec && c.durationSec > 0 ? c.durationSec : undefined;
-      let resV: number | undefined, resA: number | undefined;
-      try {
-        const p = await ffmpegMedia.probeMedia(c.path, signal);
-        const pic = p.videoDurationSec && p.videoDurationSec > 0 ? p.videoDurationSec : p.durationSec;
-        if (pic > 0) {
-          resV = Math.min(Math.max(0, pic + (p.videoStartSec ?? 0) - t0) / spd, req ?? Infinity);
-          if (keep && p.hasAudio && c.muted !== true && !hasTr && p.durationSec > 0) {
-            const cDur = Math.min(Math.max(0, p.durationSec - t0) / spd, req ?? Infinity);
-            if (tSrc !== undefined) resV = Math.max(resV, cDur);
-            resA = Math.max(resV, cDur);
-          } else resA = resV;
-        }
-      } catch {
-        signal?.throwIfAborted();
-      }
-      vDur = resV ?? req ?? 5;
-      adv = resA ?? vDur;
+      let p: MediaProbeResult | undefined;
+      try { p = await ffmpegMedia.probeMedia(c.path, signal); }
+      catch { signal?.throwIfAborted(); }
+      [vDur, adv] = clipSpan(c, p, keep, hasTr) ?? [5, 5];
     }
     endPic = s + vDur;
     cursor += adv;
