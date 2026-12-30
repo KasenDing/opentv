@@ -176,14 +176,30 @@ async function withExisting(
   expected: Stats,
   write: (handle: FileHandle) => Promise<void>,
   openTarget: (file: string, flags: string) => Promise<FileHandle> = open,
-  checkLibrary: () => Promise<void> | void = assertActiveLibrary,
+  checkLibrary: () => Promise<boolean> | void = assertActiveLibrary,
+  savedPath?: string,
 ) {
   const handle = await openTarget(target, 'r+');
   try {
-    const opened = await handle.stat();
-    if (opened.dev !== expected.dev || opened.ino !== expected.ino) throw new Error('The file destination changed.');
-    await guards(target, expected).beforeRename();
-    await checkLibrary();
+    const verifyDestination = async () => {
+      const opened = await handle.stat();
+      if (
+        opened.dev !== expected.dev || opened.ino !== expected.ino ||
+        opened.uid !== expected.uid || opened.gid !== expected.gid || opened.mode !== expected.mode ||
+        opened.size !== expected.size || opened.mtimeMs !== expected.mtimeMs
+      ) {
+        throw new Error('The file destination changed.');
+      }
+      if (savedPath && await resolveTarget(savedPath) !== target) {
+        throw new Error('The file destination changed.');
+      }
+      await guards(target, expected).beforeRename();
+    };
+    await verifyDestination();
+    const checked = checkLibrary();
+    if (checked && await checked) {
+      await verifyDestination();
+    }
     await write(handle);
   } finally {
     await handle.close();
@@ -254,7 +270,7 @@ async function updateExisting(
   previous: Stats,
   backup: string,
   undo: Undo[],
-  checkLibrary: () => Promise<void> | void = assertActiveLibrary,
+  checkLibrary: () => Promise<boolean> | void = assertActiveLibrary,
 ) {
   let written = 0;
   let truncated = false;
@@ -336,7 +352,7 @@ async function updateExisting(
       after = await handle.stat();
     }
     await guards(file.target, after).beforeRename();
-  }, open, checkLibrary);
+  }, open, checkLibrary, file.savedPath);
 }
 
 function undoNewFile(file: Destination, next: string, staged: Stats) {
@@ -441,7 +457,7 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
       }
     };
 
-    const checkActiveLibrary = async () => {
+    const checkActiveLibrary = (): Promise<boolean> | void => {
       try {
         assertActiveLibrary();
       } catch (error) {
@@ -450,13 +466,16 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
         // Release the reserve to run the real library check, then reacquire it
         // before mutating the destination.
         if (!reserve || (error as { code?: string })?.code !== 'library_stale') throw error;
-        try {
-          await closeReserve();
-        } catch {
-          console.warn('Could not close the temporary media reserve descriptor.');
-        }
-        assertActiveLibrary();
-        await acquireReserve();
+        return (async () => {
+          try {
+            await closeReserve();
+          } catch {
+            console.warn('Could not close the temporary media reserve descriptor.');
+          }
+          assertActiveLibrary();
+          await acquireReserve();
+          return true;
+        })();
       }
     };
 

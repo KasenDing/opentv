@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { rawProcessEnv } from '../server/providers/store.ts';
 
 const run = promisify(execFile);
 
@@ -157,11 +158,15 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
 }, async t => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-5fd-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  const isolatedHome = join(dir, 'home');
+  const locksDir = join(dir, 'locks');
+  await mkdir(isolatedHome, { recursive: true });
+  await mkdir(locksDir, { recursive: true });
   const childScript = `
     import assert from 'node:assert/strict';
     import fsSync from 'node:fs';
     import fs from 'node:fs/promises';
-    import { mkdir, readFile, writeFile } from 'node:fs/promises';
+    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
     import net from 'node:net';
     import { join } from 'node:path';
@@ -174,7 +179,6 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
     const locksDir = join(root, 'locks');
     const configPath = join(root, 'projects-location.json');
     await mkdir(libraryDir, { recursive: true });
-    await mkdir(locksDir, { recursive: true });
     const identity = identifyLibrary(libraryDir);
     const writeConfig = async (revision) => {
       await writeFile(configPath, JSON.stringify({
@@ -284,7 +288,8 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
     });
     syncBuiltinESMExports();
 
-    const writer = new LibraryWriter(location, undefined, { OPENTV_TEST_LIBRARY_LOCKS_DIR: locksDir });
+    const writerEnv = { OPENTV_TEST_MODE: '1', OPENTV_LIBRARY_LOCKS_DIR: locksDir };
+    const writer = new LibraryWriter(location, undefined, writerEnv);
 
     // 1. Two-file save succeeds under exactly 5 free FDs.
     await writer.run(async () => {
@@ -362,6 +367,7 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
     );
     assert.deepEqual(await readFile(first), next1);
     assert.deepEqual(await readFile(second), next2);
+    assert.ok((await readdir(locksDir)).length > 0);
   `;
   await run(process.execPath, [
     '--experimental-strip-types',
@@ -369,7 +375,250 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
     '-e',
     childScript,
     dir,
-  ], { timeout: 15_000 });
+  ], {
+    timeout: 15_000,
+    env: {
+      ...rawProcessEnv(),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    },
+  });
+  const homeEntries = await readdir(isolatedHome);
+  if (homeEntries.length !== 0) {
+    throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
+  }
+});
+
+test('saveLocalMedia preserves external edits made while reopening the rollback reserve under five descriptors', {
+  skip: process.platform !== 'linux' && process.platform !== 'win32',
+}, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-reopen-edit-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const isolatedHome = join(dir, 'home');
+  const locksDir = join(dir, 'locks');
+  await mkdir(isolatedHome, { recursive: true });
+  await mkdir(locksDir, { recursive: true });
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import net from 'node:net';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import { identifyLibrary, LibraryWriter } from './server/projects/library-lock.ts';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    const root = process.argv[1];
+    const libraryDir = join(root, 'projects');
+    const locksDir = join(root, 'locks');
+    const configPath = join(root, 'projects-location.json');
+    await mkdir(libraryDir, { recursive: true });
+    const identity = identifyLibrary(libraryDir);
+    await writeFile(configPath, JSON.stringify({
+      schemaVersion: 1,
+      revision: 1,
+      active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
+      knownRoots: [],
+    }));
+    const location = {
+      ok: true,
+      dir: libraryDir,
+      source: 'config',
+      configPath,
+      revision: 1,
+      activeId: identity.id,
+      volumeId: identity.volumeId,
+      knownRoots: [],
+      overriddenByEnv: false,
+    };
+
+    const first = join(libraryDir, 'shot.png');
+    const second = join(libraryDir, 'shot-2.png');
+    const original1 = Buffer.from('original-shot-1');
+    const original2 = Buffer.from('original-shot-2');
+    const externalEdit1 = Buffer.from('external-editor-change-during-reserve-reopen-1');
+    const externalEdit2 = Buffer.from('external-editor-change-during-reserve-reopen-2');
+    const replacement1 = Buffer.from('replacement-shot-1');
+    const replacement2 = Buffer.from('replacement-shot-2');
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+
+    let openFds = 0;
+    const budget = 5;
+    let trackBudget = false;
+    let backupOpenCount = 0;
+    let editOnBackupOpen = 0;
+    let editTarget = '';
+    let editBytes = Buffer.alloc(0);
+
+    const realCreateServer = net.createServer;
+    mock.method(net, 'createServer', function(...args) {
+      const server = realCreateServer.apply(this, args);
+      const realListen = server.listen.bind(server);
+      const realClose = server.close.bind(server);
+      let listening = false;
+      server.listen = function(...listenArgs) {
+        if (trackBudget && openFds >= budget) {
+          queueMicrotask(() => {
+            server.emit('error', Object.assign(new Error('too many open files'), { code: 'EMFILE' }));
+          });
+          return server;
+        }
+        const cb = typeof listenArgs.at(-1) === 'function' ? listenArgs.pop() : undefined;
+        return realListen(...listenArgs, () => {
+          listening = true;
+          openFds += 1;
+          cb?.();
+        });
+      };
+      server.close = function(cb) {
+        return realClose(err => {
+          if (listening) {
+            listening = false;
+            openFds -= 1;
+          }
+          cb?.(err);
+        });
+      };
+      return server;
+    });
+
+    const realOpen = fs.open;
+    mock.method(fs, 'open', async function(target, flags, ...rest) {
+      if (trackBudget && typeof target === 'string' && target.endsWith('0.old')) {
+        backupOpenCount += 1;
+        if (backupOpenCount === editOnBackupOpen) {
+          // Delay reserve reacquisition and simulate another process editing the destination in between.
+          await delay(30);
+          fsSync.writeFileSync(editTarget, editBytes);
+        }
+      }
+      if (trackBudget && openFds >= budget) {
+        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+      }
+      openFds += 1;
+      try {
+        const handle = await realOpen.call(this, target, flags, ...rest);
+        const realClose = handle.close.bind(handle);
+        let closed = false;
+        handle.close = async () => {
+          try {
+            return await realClose();
+          } finally {
+            if (!closed) {
+              closed = true;
+              openFds -= 1;
+            }
+          }
+        };
+        return handle;
+      } catch (error) {
+        openFds -= 1;
+        throw error;
+      }
+    });
+
+    const realReadFileSync = fsSync.readFileSync;
+    mock.method(fsSync, 'readFileSync', function(target, ...rest) {
+      if (trackBudget && target === configPath && openFds >= budget) {
+        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+      }
+      return realReadFileSync.call(this, target, ...rest);
+    });
+    syncBuiltinESMExports();
+
+    const writer = new LibraryWriter(location, undefined, {
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    });
+
+    // Case 1: external edit hits the first destination while reopening the reserve (2nd open of 0.old).
+    backupOpenCount = 0;
+    editOnBackupOpen = 2;
+    editTarget = first;
+    editBytes = externalEdit1;
+    await writer.run(async () => {
+      trackBudget = true;
+      try {
+        await assert.rejects(
+          saveLocalMedia({
+            model: 'mock',
+            outputs: [
+              { mimeType: 'image/png', buffer: replacement1 },
+              { mimeType: 'image/png', buffer: replacement2 },
+            ],
+          }, first),
+          error => {
+            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+            return true;
+          },
+        );
+      } finally {
+        trackBudget = false;
+      }
+    });
+    assert.equal(openFds, 0);
+    assert.deepEqual(await readFile(first), externalEdit1);
+    assert.deepEqual(await readFile(second), original2);
+
+    // Case 2: external edit hits the second destination while reopening the reserve (3rd open of 0.old).
+    // First destination must roll back to its pre-save contents, and second keeps the external edit.
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+    backupOpenCount = 0;
+    editOnBackupOpen = 3;
+    editTarget = second;
+    editBytes = externalEdit2;
+    await writer.run(async () => {
+      trackBudget = true;
+      try {
+        await assert.rejects(
+          saveLocalMedia({
+            model: 'mock',
+            outputs: [
+              { mimeType: 'image/png', buffer: replacement1 },
+              { mimeType: 'image/png', buffer: replacement2 },
+            ],
+          }, first),
+          error => {
+            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+            return true;
+          },
+        );
+      } finally {
+        trackBudget = false;
+      }
+    });
+    assert.equal(openFds, 0);
+    assert.deepEqual(await readFile(first), original1);
+    assert.deepEqual(await readFile(second), externalEdit2);
+    assert.ok((await readdir(locksDir)).length > 0);
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], {
+    timeout: 15_000,
+    env: {
+      ...rawProcessEnv(),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    },
+  });
+  const homeEntries = await readdir(isolatedHome);
+  if (homeEntries.length !== 0) {
+    throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
+  }
 });
 
 test('lock acquisition retries EMFILE when a competing batch finishes during partial-lock cleanup', {
