@@ -176,13 +176,14 @@ async function withExisting(
   expected: Stats,
   write: (handle: FileHandle) => Promise<void>,
   openTarget: (file: string, flags: string) => Promise<FileHandle> = open,
+  checkLibrary: () => Promise<void> | void = assertActiveLibrary,
 ) {
   const handle = await openTarget(target, 'r+');
   try {
     const opened = await handle.stat();
     if (opened.dev !== expected.dev || opened.ino !== expected.ino) throw new Error('The file destination changed.');
     await guards(target, expected).beforeRename();
-    assertActiveLibrary();
+    await checkLibrary();
     await write(handle);
   } finally {
     await handle.close();
@@ -248,7 +249,13 @@ async function restoreExistingSingleFd(
   }
 }
 
-async function updateExisting(file: Destination, previous: Stats, backup: string, undo: Undo[]) {
+async function updateExisting(
+  file: Destination,
+  previous: Stats,
+  backup: string,
+  undo: Undo[],
+  checkLibrary: () => Promise<void> | void = assertActiveLibrary,
+) {
   let written = 0;
   let truncated = false;
   let after: Stats | undefined;
@@ -299,12 +306,18 @@ async function updateExisting(file: Destination, previous: Stats, backup: string
         await guards(file.target, restored).beforeRename();
       });
     } catch (error) {
-      if (!entered && isFdExhausted(error)) {
+      if (!entered && (isFdExhausted(error) || (error as { code?: string })?.code === 'library_stale')) {
         if (source) {
           const toClose = source;
           source = undefined;
-          await toClose.close();
+          try {
+            await toClose.close();
+          } catch {
+            console.warn('Could not close the media backup descriptor before single-descriptor rollback.');
+          }
         }
+        // Re-verify whether library_stale was only caused by EMFILE while holding source + target.
+        if (!isFdExhausted(error)) assertActiveLibrary();
         await restoreExistingSingleFd(file, previous, backup, written, truncated, expected, size);
         return;
       }
@@ -323,7 +336,7 @@ async function updateExisting(file: Destination, previous: Stats, backup: string
       after = await handle.stat();
     }
     await guards(file.target, after).beforeRename();
-  });
+  }, open, checkLibrary);
 }
 
 function undoNewFile(file: Destination, next: string, staged: Stats) {
@@ -415,17 +428,41 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
       }
     }
 
+    const acquireReserve = async () => {
+      if (reserve) return;
+      if (firstBackup) {
+        reserve = await open(firstBackup, 'r');
+      } else if (files.length > 1) {
+        const stageDir = stages.values().next().value;
+        if (stageDir) {
+          reservePath = path.join(stageDir, '.reserve');
+          reserve = await open(reservePath, 'wx');
+        }
+      }
+    };
+
+    const checkActiveLibrary = async () => {
+      try {
+        assertActiveLibrary();
+      } catch (error) {
+        // Under a tight descriptor budget, holding the rollback reserve alongside
+        // an open destination handle can starve projects-location.json reads.
+        // Release the reserve to run the real library check, then reacquire it
+        // before mutating the destination.
+        if (!reserve || (error as { code?: string })?.code !== 'library_stale') throw error;
+        try {
+          await closeReserve();
+        } catch {
+          console.warn('Could not close the temporary media reserve descriptor.');
+        }
+        assertActiveLibrary();
+        await acquireReserve();
+      }
+    };
+
     // Hold one descriptor before mutating any destination so rollback still has
     // a guaranteed descriptor slot if the process hits EMFILE mid-batch.
-    if (firstBackup) {
-      reserve = await open(firstBackup, 'r');
-    } else if (files.length > 1) {
-      const stageDir = stages.values().next().value;
-      if (stageDir) {
-        reservePath = path.join(stageDir, '.reserve');
-        reserve = await open(reservePath, 'wx');
-      }
-    }
+    await acquireReserve();
 
     const undo: Undo[] = [];
     try {
@@ -437,7 +474,7 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
         };
         if (file.previous) {
           await beforeRename();
-          await updateExisting(file, file.previous, file.backup, undo);
+          await updateExisting(file, file.previous, file.backup, undo, checkActiveLibrary);
         } else {
           await renameWithRetry(file.next, file.target, { ...check, beforeRename });
           undo.push(() => undoNewFile(file, file.next, file.staged));
@@ -445,7 +482,11 @@ async function publish(outputs: Destination[], reserved: ReadonlySet<string>) {
       }
     } catch (error) {
       await withMediaRollbackPriority(async () => {
-        await closeReserve();
+        try {
+          await closeReserve();
+        } catch {
+          console.warn('Could not close the temporary media reserve descriptor.');
+        }
         for (const restore of undo.reverse()) {
           try {
             await restore();

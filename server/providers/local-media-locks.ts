@@ -332,11 +332,18 @@ export async function withCrossProcessMediaLocks<T>(
           }
           break;
         } catch (error) {
+          const hadOtherHolders = heldCrossProcessLocks > held.length;
           await releaseHeld();
-          if (!isFdExhausted(error) || heldCrossProcessLocks === 0 || performance.now() >= effectiveDeadline) {
+          if (
+            !isFdExhausted(error) ||
+            (!hadOtherHolders && heldCrossProcessLocks === 0) ||
+            performance.now() >= effectiveDeadline
+          ) {
             throw error;
           }
-          await waitForLockRelease(effectiveDeadline);
+          if (heldCrossProcessLocks > 0) {
+            await waitForLockRelease(effectiveDeadline);
+          }
         }
       }
       return await work();
