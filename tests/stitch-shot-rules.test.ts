@@ -1203,3 +1203,79 @@ test('intervening narration accounts for final recording after reordered overflo
     assert.equal(audible(pcm, 5.8), 'C', label + ': C full through 5.8 s');
   }
 });
+
+test('standalone narration uses an earlier silent gap when deferred dialogue starts on the second clip', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const key of ['1', '2'] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=2:r=24',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: 2 };
+  }
+  for (const key of ['A', 'X', 'Y'] as const) {
+    await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, 1));
+    timedMedia[key] = { ...media[key], durationSec: 1 };
+  }
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'XAY' };
+    const { doc, body } = stitchCase({
+      id: `second-clip-dialogue-earlier-gap-${mode}`,
+      shots: 'B- A2 X-',
+      silent: 'B',
+      clips: '12',
+      voices: 'XAY',
+      ...modeField,
+      sub: 'B/A',
+      voice: 'Y/A~X',
+    }, canvas, timedMedia);
+    const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+    const label = `${mode} XAY (A on clip 2)`;
+    assert.equal([cues.get(0) ?? '-', cues.get(2) ?? '-'].join('/'), 'B/A', label + ' captions');
+    assert.equal(audible(pcm, 0), 'Y', label + ': Y starts in opening gap at 0 s');
+    assert.equal(audible(pcm, 0.5), 'Y', label + ': Y mid at 0.5 s');
+    assert.equal(audible(pcm, 0.8), 'Y', label + ': Y full through 0.8 s');
+    assert.equal(audible(pcm, 1.5), '', label + ': silent between Y and clip 2');
+    assert.equal(audible(pcm, 2), 'A', label + ': A stays on second clip at 2 s');
+    assert.equal(audible(pcm, 2.8), 'A', label + ': A full through 2.8 s');
+    assert.equal(audible(pcm, 3), 'X', label + ': X follows A at 3 s');
+    assert.equal(audible(pcm, 3.8), 'X', label + ': X full through 3.8 s');
+  }
+});
+
+test('fallback sound-effect timing stays independent of reordered speech', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 0.5));
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 1.5));
+  const baseMedia = {
+    ...media,
+    X: { ...media.X, durationSec: 0.5 },
+    Y: { ...media.Y, durationSec: 1.5 },
+  };
+
+  for (const [aDur, mode] of [[1.5, 'storyboard'], [1.5, 'explicit'], [2, 'storyboard']] as const) {
+    await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', aDur));
+    const caseMedia = { ...baseMedia, A: { ...media.A, durationSec: aDur } };
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : { audio: 'BCXYA' };
+    const { doc, body } = stitchCase({
+      id: `fallback-sfx-reordered-speech-a${aDur}-${mode}`,
+      shots: 'A1 D- X-',
+      silent: 'D',
+      clips: '12',
+      voices: 'BCXYA',
+      roles: { B: 'sfx', C: 'sfx', Y: 'sfx' },
+      ...modeField,
+      sub: 'A/D',
+      voice: 'A+B~A+Y/A+C+Y~X+Y',
+    }, canvas, caseMedia);
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const label = `${mode} BCXYA (A=${aDur}s)`;
+    assert.equal(audible(pcm, 0), 'A+B', label + ': A and sfx B at 0 s');
+    assert.equal(audible(pcm, 0.5), 'A+Y', label + ': fallback sfx Y starts at 0.5 s');
+    assert.equal(audible(pcm, 1), 'A+C+Y', label + ': sfx C at 1 s alongside A and Y');
+    assert.equal(audible(pcm, 1.5), aDur === 1.5 ? 'X+Y' : 'A+Y', label + ': Y audible at 1.5 s');
+    assert.equal(audible(pcm, 1.8), aDur === 1.5 ? 'X+Y' : 'A+Y', label + ': Y plays in full through 1.8 s');
+  }
+});

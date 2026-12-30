@@ -136,14 +136,19 @@ export interface StitchOrderableAudioTrack {
   fitBeforeClipIndex?: number;
   packBeforeNextClip?: boolean;
   packIfTruncated?: boolean;
+  allowEarlierGap?: boolean;
+  standalone?: boolean;
+  origIndex?: number;
 }
 
 // Sequential alignment advances a shared voice cursor. Sort bound shot dialogue by cut,
 // defer earlier scripted overflow after the final bound cut in script order, and keep
 // standalone narration, music and sound effects in place (recording a preferred slot when
 // deferring earlier overflow opens a gap before a later bound cut, packing deferred
-// overflow after bound dialogue without consuming the next clip cut, and allowing
-// reordered overflow to pack when waiting for the next cut would truncate it).
+// overflow after bound dialogue without consuming the next clip cut, allowing reordered
+// overflow to pack when waiting for the next cut would truncate it, letting deferred
+// trailing standalone narration use earlier silent gaps, and preserving fallback sfx
+// timing via pre-reorder indices).
 export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
   tracks: T[],
 ): Array<T & {
@@ -151,9 +156,17 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
   fitBeforeClipIndex?: number;
   packBeforeNextClip?: boolean;
   packIfTruncated?: boolean;
+  allowEarlierGap?: boolean;
+  standalone?: boolean;
+  origIndex?: number;
 }> {
-  const isVoice = (track: T) => track.role !== 'bgm' && track.role !== 'sfx';
-  const voices = tracks.filter(isVoice);
+  type IndexedTrack = T & { origIndex?: number };
+  const isVoice = (track: IndexedTrack) => track.role !== 'bgm' && track.role !== 'sfx';
+  const hasSfx = tracks.some(track => track.role === 'sfx');
+  const indexed: IndexedTrack[] = hasSfx
+    ? tracks.map((track, origIndex) => ({ ...track, origIndex }))
+    : tracks;
+  const voices = indexed.filter(isVoice);
   const bound = voices
     .filter(track => track.clipIndex !== undefined)
     .sort((a, b) => a.clipIndex! - b.clipIndex!);
@@ -173,7 +186,7 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
     }
   }
 
-  const alignedIndex = new Map<T, number>();
+  const alignedIndex = new Map<IndexedTrack, number>();
   aligned.forEach((track, i) => alignedIndex.set(track, i));
   const origPos = overflow.map(track => alignedIndex.get(track)!);
   const maxBefore: number[] = [];
@@ -189,7 +202,7 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
     if (origPos[k] < runMin) runMin = origPos[k];
   }
   const markReordered = (movedOverflow: ReadonlySet<number>) => {
-    const reordered = new Set<T>();
+    const reordered = new Set<IndexedTrack>();
     for (let k = 0; k < overflow.length; k++) {
       if (movedOverflow.has(origPos[k]) || maxBefore[k] > origPos[k] || minAfter[k] < origPos[k]) {
         reordered.add(overflow[k]);
@@ -198,11 +211,13 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
     return reordered;
   };
 
-  type OrderedTrack = T & {
+  type OrderedTrack = IndexedTrack & {
     preferredClipIndex?: number;
     fitBeforeClipIndex?: number;
     packBeforeNextClip?: boolean;
     packIfTruncated?: boolean;
+    allowEarlierGap?: boolean;
+    standalone?: boolean;
   };
   let orderedVoices: OrderedTrack[];
   if (lastBoundIdx === -1 || !overflow.length) {
@@ -218,7 +233,7 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
   } else {
     orderedVoices = [];
     const movedOverflow = new Set<number>();
-    let gap: Array<{ track: T; naturalSlot: number }> = [];
+    let gap: Array<{ track: IndexedTrack; naturalSlot: number }> = [];
     let gapHasEarlierOverflow = false;
     let prevClip = -1;
     let gapOffset = 0;
@@ -236,11 +251,11 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
             const maxSlot = slotEnd - (gap.length - 1 - j);
             const slot = Math.max(minSlot, Math.min(item.naturalSlot, maxSlot));
             orderedVoices.push(slot > minSlot
-              ? { ...item.track, preferredClipIndex: slot, fitBeforeClipIndex: track.clipIndex - (gap.length - 1 - j) }
-              : item.track);
+              ? { ...item.track, standalone: true, preferredClipIndex: slot, fitBeforeClipIndex: track.clipIndex - (gap.length - 1 - j) }
+              : { ...item.track, standalone: true });
             minSlot = slot + 1;
           } else {
-            orderedVoices.push(item.track);
+            orderedVoices.push({ ...item.track, standalone: true });
           }
         }
         orderedVoices.push(track);
@@ -259,6 +274,7 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
     }
 
     const reorderedOverflow = markReordered(movedOverflow);
+    const hasDeferredOverflow = movedOverflow.size > 0;
     let nextOverflow = 0;
     for (let i = 0; i < aligned.length; i++) {
       if (!movedOverflow.has(i) && i <= lastBoundIdx) continue;
@@ -275,13 +291,13 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
           }
           : next);
       } else {
-        orderedVoices.push(track);
+        orderedVoices.push(hasDeferredOverflow ? { ...track, standalone: true, allowEarlierGap: true } : track);
       }
     }
   }
 
   let nextVoice = 0;
-  return tracks.map(track => isVoice(track) ? orderedVoices[nextVoice++] : track);
+  return indexed.map(track => isVoice(track) ? orderedVoices[nextVoice++] : track);
 }
 
 export function resolveStitchShots(nodes: CanvasNode[], paths: string[], edges: CanvasDocument['edges'] = []) {
