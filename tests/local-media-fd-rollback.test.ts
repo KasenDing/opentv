@@ -47,11 +47,12 @@ test('saveLocalMedia preserves originals and cause error when closing the reserv
       await writeFile(first, original1);
       await writeFile(second, original2);
 
-      let backupOpenCount = 0;
+      let failFirstBackupClose = true;
       const realOpen = fs.open;
       const openMock = mock.method(fs, 'open', async function(target, flags, ...rest) {
         const handle = await realOpen.call(this, target, flags, ...rest);
-        if (typeof target === 'string' && target.endsWith('0.old') && ++backupOpenCount === 2) {
+        if (typeof target === 'string' && target.endsWith('0.old') && failFirstBackupClose) {
+          failFirstBackupClose = false;
           const realClose = handle.close.bind(handle);
           handle.close = async () => {
             await realClose();
@@ -99,11 +100,10 @@ test('saveLocalMedia preserves originals and cause error when closing the reserv
       await writeFile(first, original1);
       await writeFile(second, original2);
 
-      let backupOpenCount = 0;
       const realOpen = fs.open;
       const openMock = mock.method(fs, 'open', async function(target, flags, ...rest) {
         const handle = await realOpen.call(this, target, flags, ...rest);
-        if (typeof target === 'string' && target.endsWith('0.old') && ++backupOpenCount >= 2) {
+        if (typeof target === 'string' && target.endsWith('0.old')) {
           const realClose = handle.close.bind(handle);
           handle.close = async () => {
             await realClose();
@@ -503,11 +503,10 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
           const beforeEdit = preserveTimestamps ? fsSync.statSync(editTarget) : undefined;
           fsSync.writeFileSync(editTarget, editBytes);
           if (beforeEdit) {
-            fsSync.utimesSync(editTarget, beforeEdit.atime, beforeEdit.mtime);
+            fsSync.utimesSync(editTarget, beforeEdit.atimeMs / 1000, beforeEdit.mtimeMs / 1000);
             const afterEdit = fsSync.statSync(editTarget);
             assert.equal(afterEdit.size, beforeEdit.size);
             assert.equal(afterEdit.mtimeMs, beforeEdit.mtimeMs);
-            assert.equal(afterEdit.atimeMs, beforeEdit.atimeMs);
           }
         }
       }
@@ -550,10 +549,10 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
       OPENTV_LIBRARY_LOCKS_DIR: locksDir,
     });
 
-    // 0.old opens: #1 hashFile, #2 initial acquireReserve, #3 reopen for 1st destination, #4 reopen for 2nd destination.
-    // Case 1: external edit hits the first destination while reopening the reserve (3rd open of 0.old).
+    // 0.old opens: #1 initial acquireReserve, #2 reopen for 1st destination, #3 reopen for 2nd destination.
+    // Case 1: external edit hits the first destination while reopening the reserve (2nd open of 0.old).
     backupOpenCount = 0;
-    editOnBackupOpen = 3;
+    editOnBackupOpen = 2;
     editTarget = first;
     editBytes = externalEdit1;
     await writer.run(async () => {
@@ -580,12 +579,12 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
     assert.deepEqual(await readFile(first), externalEdit1);
     assert.deepEqual(await readFile(second), original2);
 
-    // Case 2: external edit hits the second destination while reopening the reserve (4th open of 0.old).
+    // Case 2: external edit hits the second destination while reopening the reserve (3rd open of 0.old).
     // First destination must roll back to its pre-save contents, and second keeps the external edit.
     await writeFile(first, original1);
     await writeFile(second, original2);
     backupOpenCount = 0;
-    editOnBackupOpen = 4;
+    editOnBackupOpen = 3;
     editTarget = second;
     editBytes = externalEdit2;
     await writer.run(async () => {
@@ -630,11 +629,11 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
       await fs.utimes(second, fixedTime, fixedTime);
     };
 
-    // Case 3: first destination edited with preserved size and timestamps.
+    // Case 3: first destination edited with preserved size and mtime (caught by ctime).
     await resetLarge();
     preserveTimestamps = true;
     backupOpenCount = 0;
-    editOnBackupOpen = 3;
+    editOnBackupOpen = 2;
     editTarget = first;
     editBytes = sameMetaEdit1;
     await writer.run(async () => {
@@ -649,7 +648,7 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
             ],
           }, first),
           error => {
-            assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save/i);
+            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed|edited during the save/i);
             return true;
           },
         );
@@ -661,10 +660,10 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
     assert.deepEqual(await readFile(first), sameMetaEdit1);
     assert.deepEqual(await readFile(second), largeOriginal2);
 
-    // Case 4: second destination edited with preserved size and timestamps; first rolls back.
+    // Case 4: second destination edited with preserved size and mtime; first rolls back.
     await resetLarge();
     backupOpenCount = 0;
-    editOnBackupOpen = 4;
+    editOnBackupOpen = 3;
     editTarget = second;
     editBytes = sameMetaEdit2;
     await writer.run(async () => {
@@ -679,7 +678,7 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
             ],
           }, first),
           error => {
-            assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save/i);
+            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed|edited during the save/i);
             return true;
           },
         );
@@ -690,6 +689,68 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
     assert.equal(openFds, 0);
     assert.deepEqual(await readFile(first), largeOriginal1);
     assert.deepEqual(await readFile(second), sameMetaEdit2);
+
+    // Case 5: edit byte 7 (preserving size and mtime) during reserve-reopen backup verification
+    // AFTER the scan has already passed byte 7; post-scan ctime recheck must catch it.
+    await resetLarge();
+    preserveTimestamps = false;
+    backupOpenCount = 0;
+    editOnBackupOpen = 0;
+    let editedDuringScan = false;
+    const expectedDuringScan = Buffer.from(largeOriginal1);
+    expectedDuringScan[7] ^= 0xff;
+    const realOpenForScan = fs.open;
+    const scanOpenMock = mock.method(fs, 'open', async function(target, flags, ...rest) {
+      const handle = await realOpenForScan.call(this, target, flags, ...rest);
+      if (trackBudget && typeof target === 'string' && target.endsWith('0.old')) {
+        const realRead = handle.read.bind(handle);
+        handle.read = async (buffer, offset, length, position) => {
+          if (!editedDuringScan && position >= 64 * 1024) {
+            editedDuringScan = true;
+            const beforeEdit = fsSync.statSync(first);
+            const fd = fsSync.openSync(first, 'r+');
+            try {
+              fsSync.writeSync(fd, Buffer.from([expectedDuringScan[7]]), 0, 1, 7);
+            } finally {
+              fsSync.closeSync(fd);
+            }
+            fsSync.utimesSync(first, beforeEdit.atimeMs / 1000, beforeEdit.mtimeMs / 1000);
+            const afterEdit = fsSync.statSync(first);
+            assert.equal(afterEdit.size, beforeEdit.size);
+            assert.equal(afterEdit.mtimeMs, beforeEdit.mtimeMs);
+          }
+          return realRead(buffer, offset, length, position);
+        };
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    await writer.run(async () => {
+      trackBudget = true;
+      try {
+        await assert.rejects(
+          saveLocalMedia({
+            model: 'mock',
+            outputs: [
+              { mimeType: 'image/png', buffer: replacement1 },
+              { mimeType: 'image/png', buffer: replacement2 },
+            ],
+          }, first),
+          error => {
+            assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+            return true;
+          },
+        );
+      } finally {
+        trackBudget = false;
+        scanOpenMock.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+    assert.equal(editedDuringScan, true);
+    assert.equal(openFds, 0);
+    assert.deepEqual(await readFile(first), expectedDuringScan);
+    assert.deepEqual(await readFile(second), largeOriginal2);
     assert.ok((await readdir(locksDir)).length > 0);
   `;
   await run(process.execPath, [
@@ -712,6 +773,83 @@ test('saveLocalMedia preserves external edits made while reopening the rollback 
   if (homeEntries.length !== 0) {
     throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
   }
+});
+
+test('saveLocalMedia detects an ordinary staging edit that preserves size and mtime via ctime', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media staging-ctime-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    const root = process.argv[1];
+    const first = join(root, 'frame.png');
+    const second = join(root, 'frame-2.png');
+    const fixedSec = 1_700_000_000;
+    const original1 = Buffer.alloc(70 * 1024, 0x31);
+    const original2 = Buffer.alloc(16, 0x32);
+    const edited1 = Buffer.from(original1);
+    edited1[7] ^= 0xff;
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+    await fs.utimes(first, fixedSec, fixedSec);
+    await fs.utimes(second, fixedSec, fixedSec);
+
+    let edited = false;
+    const realCopyFile = fs.copyFile;
+    const copyMock = mock.method(fs, 'copyFile', async (src, dest, mode) => {
+      await realCopyFile(src, dest, mode);
+      if (!edited && src === first) {
+        edited = true;
+        const before = fsSync.statSync(first);
+        const fd = fsSync.openSync(first, 'r+');
+        try {
+          fsSync.writeSync(fd, Buffer.from([edited1[7]]), 0, 1, 7);
+        } finally {
+          fsSync.closeSync(fd);
+        }
+        fsSync.utimesSync(first, before.atimeMs / 1000, before.mtimeMs / 1000);
+        const after = fsSync.statSync(first);
+        assert.equal(after.size, before.size);
+        assert.equal(after.mtimeMs, before.mtimeMs);
+      }
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        saveLocalMedia({
+          model: 'mock',
+          outputs: [
+            { mimeType: 'image/png', buffer: Buffer.from('next-1') },
+            { mimeType: 'image/png', buffer: Buffer.from('next-2') },
+          ],
+        }, first),
+        error => {
+          assert.match(error?.cause?.message ?? error?.message ?? '', /destination changed/i);
+          return true;
+        },
+      );
+    } finally {
+      copyMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(edited, true);
+    assert.deepEqual(await readFile(first), edited1);
+    assert.deepEqual(await readFile(second), original2);
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], { timeout: 15_000 });
 });
 
 test('saveLocalMedia with a configured LibraryWriter saves and rolls back two new files within two descriptors', {
