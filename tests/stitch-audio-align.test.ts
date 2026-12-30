@@ -168,6 +168,49 @@ describe('planSequentialAudioTimings', () => {
     }
   });
 
+  it('places earlier standalone narration into a gap ahead of intervening bound dialogue', () => {
+    const cases: Array<{
+      name: string;
+      clips: number[];
+      specs: Spec[];
+      expected: Array<[string, number]>;
+    }> = [
+      {
+        name: 'uniform 1s recordings on [1, 1, 1, 2]',
+        clips: [1, 1, 1, 2],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'C', dur: 1, clipIndex: 1 },
+          { id: 'A', dur: 1 },
+          { id: 'B', dur: 1, clipIndex: 3 },
+          { id: 'Y', dur: 1 },
+        ],
+        expected: [['C', 1], ['A', 0], ['B', 3], ['X', 4], ['Y', 2]],
+      },
+      {
+        name: 'varied recording lengths on [1, 1, 1, 2]',
+        clips: [1, 1, 1, 2],
+        specs: [
+          { id: 'X', dur: 0.8, overflowOrder: 0 },
+          { id: 'C', dur: 0.6, clipIndex: 1 },
+          { id: 'A', dur: 0.7 },
+          { id: 'B', dur: 0.9, clipIndex: 3 },
+          { id: 'Y', dur: 1.0 },
+        ],
+        expected: [['C', 1], ['A', 0], ['B', 3], ['X', 3.9], ['Y', 1.6]],
+      },
+    ];
+    for (const c of cases) {
+      const timed = schedule(c.clips, c.specs);
+      assert.deepEqual(timed, c.expected, c.name);
+      const pos = new Map(timed);
+      assert.ok((pos.get('Y') as number) > (pos.get('A') as number), c.name + ': Y follows A');
+      assert.equal(pos.get('C'), 1, c.name + ': C stays on shot 2');
+      assert.equal(pos.get('B'), 3, c.name + ': B stays on shot 4');
+      assert.ok((pos.get('X') as number) > (pos.get('B') as number), c.name + ': X follows B');
+    }
+  });
+
   it('preserves main timing on already-ordered tracks without deferred overflow', () => {
     const timed = schedule([3, 2, 2], [
       { id: 'S1', dur: 0.8 },

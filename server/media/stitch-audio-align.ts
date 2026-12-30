@@ -176,7 +176,8 @@ export function planSequentialAudioTimings(
         : (clipIdx !== undefined ? clipStartTimes[clipIdx] : undefined) ?? nextClip ?? nextVoiceoverSec;
       let startSec = Math.max(nextVoiceoverSec, slotStart);
       let placedEarlier = false;
-      if (track.allowEarlierGap && clipIdx === undefined && remainingVoiceEnd(i, startSec) > totalClipSec + 1e-6) {
+      if ((compactThis || (track.allowEarlierGap && remainingVoiceEnd(i, startSec) > totalClipSec + 1e-6))
+        && clipIdx === undefined) {
         const gapStart = findEarlierGap(dur, startSec);
         if (gapStart !== undefined) {
           startSec = gapStart;
@@ -213,7 +214,7 @@ export function planSequentialAudioTimings(
 
   const pass1 = runPass(false);
   const s1 = scorePass(pass1);
-  if (s1.allFit || !tracks.some(t => t.allowEarlierGap)) return pass1;
+  if (s1.allFit || !tracks.some(t => t.allowEarlierGap || t.packBeforeNextClip)) return pass1;
   const pass2 = runPass(true);
   const s2 = scorePass(pass2);
   if (s2.droppedCount < s1.droppedCount || (s2.droppedCount === s1.droppedCount && s2.audibleSec > s1.audibleSec + 1e-6)) {

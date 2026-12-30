@@ -1351,3 +1351,46 @@ test('fallback sound effect matches main timing when bound voices arrive in reve
     assert.equal(audible(pcm, 1.6), '', label + ': silent after sfx Y ends at 1.5 s');
   }
 });
+
+test('earlier standalone narration fills gap ahead of intervening bound dialogue so trailing narration fits', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 1], ['2', 1], ['3', 1], ['4', 2]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  for (const key of ['X', 'C', 'A', 'B', 'Y'] as const) {
+    await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, 1));
+    timedMedia[key] = { ...media[key], durationSec: 1 };
+  }
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'XCABY' };
+    const { doc, body } = stitchCase({
+      id: `earlier-standalone-before-intervening-bound-xcaby-${mode}`,
+      shots: 'D- C2 E- B4 X-',
+      silent: 'DE',
+      clips: '1234',
+      voices: 'XCABY',
+      ...modeField,
+      sub: 'D/C/E/B',
+      voice: 'A/C/Y/B~X',
+    }, canvas, timedMedia);
+    const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+    const label = `${mode} XCABY ([1,1,1,2]s)`;
+    assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-', cues.get(2) ?? '-', cues.get(3) ?? '-'].join('/'), 'D/C/E/B', label + ' captions');
+    assert.equal(audible(pcm, 0), 'A', label + ': A fills opening gap at 0 s');
+    assert.equal(audible(pcm, 0.8), 'A', label + ': A tail at 0.8 s');
+    assert.equal(audible(pcm, 1), 'C', label + ': C stays on shot 2 at 1 s');
+    assert.equal(audible(pcm, 1.8), 'C', label + ': C tail at 1.8 s');
+    assert.equal(audible(pcm, 2), 'Y', label + ': Y fills gap at 2 s');
+    assert.equal(audible(pcm, 2.8), 'Y', label + ': Y tail at 2.8 s');
+    assert.equal(audible(pcm, 3), 'B', label + ': B stays on shot 4 at 3 s');
+    assert.equal(audible(pcm, 3.8), 'B', label + ': B tail at 3.8 s');
+    assert.equal(audible(pcm, 4), 'X', label + ': X follows B at 4 s');
+    assert.equal(audible(pcm, 4.8), 'X', label + ': X tail at 4.8 s');
+  }
+});
