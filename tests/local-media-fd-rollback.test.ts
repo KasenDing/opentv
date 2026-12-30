@@ -1415,3 +1415,399 @@ test('lock acquisition retries EMFILE when a competing batch finishes during par
     childScript,
   ], { timeout: 15_000 });
 });
+
+test('saveLocalMedia preserves concurrent appends across equal-length, shorter, and longer replacements under five descriptors', {
+  skip: process.platform !== 'linux' && process.platform !== 'win32',
+}, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media concurrent-append-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const isolatedHome = join(dir, 'home');
+  const locksDir = join(dir, 'locks');
+  await mkdir(isolatedHome, { recursive: true });
+  await mkdir(locksDir, { recursive: true });
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import net from 'node:net';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { identifyLibrary, LibraryWriter } from './server/projects/library-lock.ts';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    const root = process.argv[1];
+    const libraryDir = join(root, 'projects');
+    const locksDir = join(root, 'locks');
+    const configPath = join(root, 'projects-location.json');
+    await mkdir(libraryDir, { recursive: true });
+    const identity = identifyLibrary(libraryDir);
+    await writeFile(configPath, JSON.stringify({
+      schemaVersion: 1,
+      revision: 1,
+      active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
+      knownRoots: [],
+    }));
+    const location = {
+      ok: true,
+      dir: libraryDir,
+      source: 'config',
+      configPath,
+      revision: 1,
+      activeId: identity.id,
+      volumeId: identity.volumeId,
+      knownRoots: [],
+      overriddenByEnv: false,
+    };
+
+    const first = join(libraryDir, 'clip.bin');
+    const second = join(libraryDir, 'clip-2.bin');
+    const original1 = Buffer.alloc(192 * 1024, 0x41);
+    const original2 = Buffer.alloc(16, 0x42);
+    const appended = Buffer.from('APND');
+    const cases = [
+      { name: 'equal-mid', next: Buffer.alloc(192 * 1024, 0x51), triggerAfterFirstChunk: true, singleFdRollback: false },
+      { name: 'shorter-mid', next: Buffer.alloc(128 * 1024, 0x52), triggerAfterFirstChunk: true, singleFdRollback: false },
+      { name: 'shorter-pre-truncate', next: Buffer.alloc(128 * 1024, 0x53), triggerAfterFirstChunk: false, singleFdRollback: false },
+      { name: 'longer-pre-tail', next: Buffer.alloc(256 * 1024, 0x54), triggerAfterFirstChunk: false, singleFdRollback: false },
+      { name: 'shorter-1fd-rollback', next: Buffer.alloc(128 * 1024, 0x55), triggerAfterFirstChunk: true, singleFdRollback: true },
+    ];
+
+    let activeCase = null;
+    let appendedOnce = false;
+    let forceSingleFdOnce = false;
+    ${FD_BUDGET_HELPERS}
+    const fd = installFdBudget(5, configPath, {
+      async beforeOpen(target, openFds, trackBudget) {
+        if (trackBudget && activeCase?.singleFdRollback && forceSingleFdOnce && target === first && openFds === 3) {
+          forceSingleFdOnce = false;
+          throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+        }
+      },
+      afterOpen(target, handle) {
+        if (target === first) {
+          const realWrite = handle.write.bind(handle);
+          handle.write = async (buffer, offset, length, position) => {
+            const res = await realWrite(buffer, offset, length, position);
+            if (activeCase && !appendedOnce && Buffer.isBuffer(buffer) && buffer.buffer === activeCase.next.buffer) {
+              const endOffset = position + res.bytesWritten;
+              const overlap = Math.min(activeCase.next.length, original1.length);
+              const hit = activeCase.triggerAfterFirstChunk
+                ? position === 0
+                : endOffset === overlap;
+              if (hit) {
+                appendedOnce = true;
+                fsSync.appendFileSync(first, appended);
+                if (activeCase.singleFdRollback) forceSingleFdOnce = true;
+              }
+            }
+            return res;
+          };
+        }
+      },
+    });
+
+    const writer = new LibraryWriter(location, undefined, {
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    });
+
+    for (const testCase of cases) {
+      await writeFile(first, original1);
+      await writeFile(second, original2);
+      activeCase = testCase;
+      appendedOnce = false;
+      forceSingleFdOnce = false;
+      await writer.run(async () => {
+        fd.setTrack(true);
+        try {
+          await assert.rejects(
+            saveLocalMedia({
+              model: 'mock',
+              outputs: [
+                { mimeType: 'image/png', buffer: testCase.next },
+                { mimeType: 'image/png', buffer: Buffer.alloc(16, 0x62) },
+              ],
+            }, first),
+            error => {
+              assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save/i, testCase.name);
+              assert.doesNotMatch(error?.message ?? '', /rollback failed/i, testCase.name);
+              return true;
+            },
+          );
+        } finally {
+          fd.setTrack(false);
+        }
+      });
+      assert.equal(appendedOnce, true, testCase.name);
+      assert.equal(fd.openFds, 0, testCase.name);
+      assert.deepEqual(await readFile(first), Buffer.concat([original1, appended]), testCase.name);
+      assert.deepEqual(await readFile(second), original2, testCase.name);
+    }
+
+    // Same-size edit in the discarded tail right before truncation must also survive.
+    const tailEditOffset = 150 * 1024;
+    const tailEdited = Buffer.from(original1);
+    tailEdited[tailEditOffset] ^= 0xff;
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+    activeCase = null;
+    let tailEditedOnce = false;
+    const realOpen = fs.open;
+    const openMock = mock.method(fs, 'open', async function(target, flags, ...rest) {
+      const handle = await realOpen.call(this, target, flags, ...rest);
+      if (target === first) {
+        const realWrite = handle.write.bind(handle);
+        handle.write = async (buffer, offset, length, position) => {
+          const res = await realWrite(buffer, offset, length, position);
+          if (!tailEditedOnce && position + res.bytesWritten === 128 * 1024) {
+            tailEditedOnce = true;
+            const rawFd = fsSync.openSync(first, 'r+');
+            try {
+              fsSync.writeSync(rawFd, Buffer.from([tailEdited[tailEditOffset]]), 0, 1, tailEditOffset);
+            } finally {
+              fsSync.closeSync(rawFd);
+            }
+          }
+          return res;
+        };
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    try {
+      await writer.run(async () => {
+        fd.setTrack(true);
+        try {
+          await assert.rejects(
+            saveLocalMedia({
+              model: 'mock',
+              outputs: [
+                { mimeType: 'image/png', buffer: Buffer.alloc(128 * 1024, 0x56) },
+                { mimeType: 'image/png', buffer: Buffer.alloc(16, 0x62) },
+              ],
+            }, first),
+            error => {
+              assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save/i);
+              assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
+              return true;
+            },
+          );
+        } finally {
+          fd.setTrack(false);
+        }
+      });
+    } finally {
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(tailEditedOnce, true);
+    assert.equal(fd.openFds, 0);
+    assert.deepEqual(await readFile(first), tailEdited);
+    assert.deepEqual(await readFile(second), original2);
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], {
+    timeout: 20_000,
+    env: {
+      ...rawProcessEnv(),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    },
+  });
+  const homeEntries = await readdir(isolatedHome);
+  if (homeEntries.length !== 0) {
+    throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
+  }
+});
+
+test('saveLocalMedia preserves a 4-byte external truncate-and-rewrite during a 48 MiB chunked write', {
+  skip: process.platform !== 'linux' && process.platform !== 'win32',
+}, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media truncate-rewrite-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const isolatedHome = join(dir, 'home');
+  const locksDir = join(dir, 'locks');
+  await mkdir(isolatedHome, { recursive: true });
+  await mkdir(locksDir, { recursive: true });
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import net from 'node:net';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { identifyLibrary, LibraryWriter } from './server/projects/library-lock.ts';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    const root = process.argv[1];
+    const libraryDir = join(root, 'projects');
+    const locksDir = join(root, 'locks');
+    const configPath = join(root, 'projects-location.json');
+    await mkdir(libraryDir, { recursive: true });
+    const identity = identifyLibrary(libraryDir);
+    await writeFile(configPath, JSON.stringify({
+      schemaVersion: 1,
+      revision: 1,
+      active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
+      knownRoots: [],
+    }));
+    const location = {
+      ok: true,
+      dir: libraryDir,
+      source: 'config',
+      configPath,
+      revision: 1,
+      activeId: identity.id,
+      volumeId: identity.volumeId,
+      knownRoots: [],
+      overriddenByEnv: false,
+    };
+
+    const first = join(libraryDir, 'large.bin');
+    const second = join(libraryDir, 'large-2.bin');
+    const size = 48 * 1024 * 1024;
+    const original1 = Buffer.alloc(size, 0x41);
+    const original2 = Buffer.alloc(16, 0x42);
+    const replacement1 = Buffer.alloc(size, 0x51);
+    const replacement2 = Buffer.alloc(16, 0x52);
+    const external = Buffer.from('WXYZ');
+    const triggerOffset = 17 * 1024 * 1024;
+
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+
+    // Case 1: external truncate-and-rewrite hits between backup verification and
+    // the positional write near 17 MiB; no sparse zero-filled gap may be written.
+    let mode = 'pre-chunk-write';
+    let replaced = false;
+    let shortWriteDone = false;
+    ${FD_BUDGET_HELPERS}
+    const fd = installFdBudget(5, configPath, {
+      afterOpen(target, handle) {
+        if (target === first) {
+          const realStat = handle.stat.bind(handle);
+          const realWrite = handle.write.bind(handle);
+          let sawTriggerChunk = false;
+          handle.write = async (buffer, offset, length, position) => {
+            if (mode === 'pre-chunk-write' && !replaced && position >= triggerOffset) {
+              // Ensure the hook only fires if the code failed to stat before writing.
+              assert.fail('positional write executed after external truncate-and-rewrite');
+            }
+            if (mode === 'short-write' && !shortWriteDone && position >= triggerOffset && length > 64 * 1024) {
+              shortWriteDone = true;
+              const partial = await realWrite(buffer, offset, 64 * 1024, position);
+              fsSync.writeFileSync(first, external);
+              replaced = true;
+              return partial;
+            }
+            if (mode === 'pre-chunk-write' && !replaced && position + length >= triggerOffset) {
+              sawTriggerChunk = true;
+            }
+            return realWrite(buffer, offset, length, position);
+          };
+          handle.stat = async (opts) => {
+            if (mode === 'pre-chunk-write' && sawTriggerChunk && !replaced) {
+              replaced = true;
+              fsSync.writeFileSync(first, external);
+            }
+            return realStat(opts);
+          };
+        }
+      },
+    });
+
+    const writer = new LibraryWriter(location, undefined, {
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    });
+
+    await writer.run(async () => {
+      fd.setTrack(true);
+      try {
+        await assert.rejects(
+          saveLocalMedia({
+            model: 'mock',
+            outputs: [
+              { mimeType: 'image/png', buffer: replacement1 },
+              { mimeType: 'image/png', buffer: replacement2 },
+            ],
+          }, first),
+          error => {
+            assert.match(error?.cause?.cause?.message ?? error?.cause?.message ?? error?.message ?? '', /edited during the save/i);
+            return true;
+          },
+        );
+      } finally {
+        fd.setTrack(false);
+      }
+    });
+    assert.equal(replaced, true);
+    assert.equal(fd.openFds, 0);
+    assert.deepEqual(await readFile(first), external);
+    assert.deepEqual(await readFile(second), original2);
+
+    // Case 2: external truncate-and-rewrite hits between a short positional write
+    // and its continuation inside writeBytes; no sparse gap may be created.
+    await writeFile(first, original1);
+    await writeFile(second, original2);
+    mode = 'short-write';
+    replaced = false;
+    shortWriteDone = false;
+    await writer.run(async () => {
+      fd.setTrack(true);
+      try {
+        await assert.rejects(
+          saveLocalMedia({
+            model: 'mock',
+            outputs: [
+              { mimeType: 'image/png', buffer: replacement1 },
+              { mimeType: 'image/png', buffer: replacement2 },
+            ],
+          }, first),
+          error => {
+            assert.match(error?.cause?.cause?.message ?? error?.cause?.message ?? error?.message ?? '', /edited during the save/i);
+            return true;
+          },
+        );
+      } finally {
+        fd.setTrack(false);
+      }
+    });
+    assert.equal(shortWriteDone, true);
+    assert.equal(replaced, true);
+    assert.equal(fd.openFds, 0);
+    assert.deepEqual(await readFile(first), external);
+    assert.deepEqual(await readFile(second), original2);
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], {
+    timeout: 30_000,
+    env: {
+      ...rawProcessEnv(),
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      OPENTV_TEST_MODE: '1',
+      OPENTV_LIBRARY_LOCKS_DIR: locksDir,
+    },
+  });
+  const homeEntries = await readdir(isolatedHome);
+  if (homeEntries.length !== 0) {
+    throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
+  }
+});
