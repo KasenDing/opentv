@@ -1279,3 +1279,75 @@ test('fallback sound-effect timing stays independent of reordered speech', async
     assert.equal(audible(pcm, 1.8), aDur === 1.5 ? 'X+Y' : 'A+Y', label + ': Y plays in full through 1.8 s');
   }
 });
+
+test('earlier standalone narration compacts into opening gap so deferred trailing narration stays audible', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  const timedMedia = { ...media };
+  for (const [key, dur] of [['1', 1], ['2', 1], ['3', 2]] as const) {
+    const file = path.join(project.rootDir, media[key].relativePath);
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${dur}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file]);
+    timedMedia[key] = { ...media[key], durationSec: dur };
+  }
+  for (const key of ['X', 'A', 'B', 'Y'] as const) {
+    await writeFile(path.join(project.rootDir, media[key].relativePath), tone(key, 1));
+    timedMedia[key] = { ...media[key], durationSec: 1 };
+  }
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'XABY' };
+    const { doc, body } = stitchCase({
+      id: `compact-earlier-standalone-xaby-${mode}`,
+      shots: 'C- D- B3 X-',
+      silent: 'CD',
+      clips: '123',
+      voices: 'XABY',
+      ...modeField,
+      sub: 'C/D/B',
+      voice: 'A/Y/B~X',
+    }, canvas, timedMedia);
+    const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+    const label = `${mode} XABY ([1,1,2]s)`;
+    assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-', cues.get(2) ?? '-'].join('/'), 'C/D/B', label + ' captions');
+    assert.equal(audible(pcm, 0), 'A', label + ': A compacts to 0 s');
+    assert.equal(audible(pcm, 0.5), 'A', label + ': A mid at 0.5 s');
+    assert.equal(audible(pcm, 0.8), 'A', label + ': A tail at 0.8 s');
+    assert.equal(audible(pcm, 1), 'Y', label + ': Y plays after A at 1 s');
+    assert.equal(audible(pcm, 1.5), 'Y', label + ': Y mid at 1.5 s');
+    assert.equal(audible(pcm, 1.8), 'Y', label + ': Y tail at 1.8 s');
+    assert.equal(audible(pcm, 2), 'B', label + ': B stays on shot 3 at 2 s');
+    assert.equal(audible(pcm, 2.8), 'B', label + ': B tail at 2.8 s');
+    assert.equal(audible(pcm, 3), 'X', label + ': X follows B at 3 s');
+    assert.equal(audible(pcm, 3.8), 'X', label + ': X tail at 3.8 s');
+  }
+});
+
+test('fallback sound effect matches main timing when bound voices arrive in reverse shot order', async t => {
+  const { server, canvas, project, media } = await fixture(t, true);
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 1));
+  const caseMedia = { ...media, Y: { ...media.Y, durationSec: 1 } };
+
+  for (const mode of ['storyboard', 'explicit', 'canvas'] as const) {
+    const modeField = mode === 'storyboard' ? { entry: 'B' } : mode === 'canvas' ? { entry: 'C' } : { audio: 'BCXYA' };
+    const { doc, body } = stitchCase({
+      id: `reversed-bound-fallback-sfx-${mode}`,
+      shots: 'A1 B2',
+      clips: '12',
+      voices: 'BCXYA',
+      roles: { C: 'sfx', X: 'sfx', Y: 'sfx' },
+      ...modeField,
+      sub: 'A/B',
+      voice: 'A+C~Y/B+X+Y~Y',
+    }, canvas, caseMedia);
+    const { srt, pcm } = await renderOutput(server, doc, body, project.rootDir);
+    const cues = new Map([...srt.matchAll(/00:00:(\d+),\d+ --> [^\n]+\n([^\r\n]+)/g)].map(m => [Number(m[1]), m[2]]));
+    const label = `${mode} BCXYA (reversed bound voices)`;
+    assert.equal([cues.get(0) ?? '-', cues.get(1) ?? '-'].join('/'), 'A/B', label + ' captions');
+    assert.equal(audible(pcm, 0), 'A+C', label + ': A and sfx C at 0 s');
+    assert.equal(audible(pcm, 0.5), 'Y', label + ': 3rd sfx Y starts at 0.5 s');
+    assert.equal(audible(pcm, 1), 'B+X+Y', label + ': B, sfx X, and sfx Y at 1 s');
+    assert.equal(audible(pcm, 1.3), 'Y', label + ': sfx Y plays in full through 1.48 s');
+    assert.equal(audible(pcm, 1.6), '', label + ': silent after sfx Y ends at 1.5 s');
+  }
+});

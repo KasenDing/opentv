@@ -74,9 +74,108 @@ describe('planSequentialAudioTimings', () => {
       { id: 'B', dur: 1, clipIndex: 2 },
       { id: 'S2', dur: 1 },
     ]);
-    const s1 = timed.find(([id]) => id === 'S1')![1] as number;
-    const s2 = timed.find(([id]) => id === 'S2')![1] as number;
-    assert.ok(s2 >= s1 + 1, `Expected S2 (${s2}) after S1 (${s1})`);
+    assert.deepEqual(timed, [['S1', 0], ['B', 2], ['X', 3], ['S2', 1]]);
+  });
+
+  it('compacts earlier standalone narration so trailing narration fits without dropping or losing order', () => {
+    const cases: Array<{
+      name: string;
+      clips: number[];
+      specs: Spec[];
+      expected: Array<[string, number]>;
+    }> = [
+      {
+        name: 'equal 1s recordings on [1, 1, 2]',
+        clips: [1, 1, 2],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'A', dur: 1 },
+          { id: 'B', dur: 1, clipIndex: 2 },
+          { id: 'Y', dur: 1 },
+        ],
+        expected: [['A', 0], ['B', 2], ['X', 3], ['Y', 1]],
+      },
+      {
+        name: 'short A and long Y on [1, 1, 2]',
+        clips: [1, 1, 2],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'A', dur: 0.5 },
+          { id: 'B', dur: 1, clipIndex: 2 },
+          { id: 'Y', dur: 1.5 },
+        ],
+        expected: [['A', 0], ['B', 2], ['X', 3], ['Y', 0.5]],
+      },
+      {
+        name: 'partial tail Y gains full audibility on [1, 1, 2]',
+        clips: [1, 1, 2],
+        specs: [
+          { id: 'X', dur: 0.5, overflowOrder: 0 },
+          { id: 'A', dur: 0.5 },
+          { id: 'B', dur: 1, clipIndex: 2 },
+          { id: 'Y', dur: 1 },
+        ],
+        expected: [['A', 0], ['B', 2], ['X', 3], ['Y', 0.5]],
+      },
+      {
+        name: 'sub-0.5s recordings on [1, 1, 2] use 0.5s voice cursor step',
+        clips: [1, 1, 2],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'A', dur: 0.32 },
+          { id: 'B', dur: 0.32, clipIndex: 2 },
+          { id: 'Y', dur: 1.2 },
+        ],
+        expected: [['A', 0], ['B', 2], ['X', 2.5], ['Y', 0.5]],
+      },
+      {
+        name: 'multiple earlier standalone narrations pack tightly on [1, 1, 1, 2]',
+        clips: [1, 1, 1, 2],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'A1', dur: 0.5 },
+          { id: 'A2', dur: 0.5 },
+          { id: 'B', dur: 1, clipIndex: 3 },
+          { id: 'Y', dur: 1.5 },
+        ],
+        expected: [['A1', 0], ['A2', 0.5], ['B', 3], ['X', 4], ['Y', 1]],
+      },
+      {
+        name: 'preserves preferred slot when Y cannot fit in the opening gap anyway',
+        clips: [1, 1, 2],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'A', dur: 1 },
+          { id: 'B', dur: 1, clipIndex: 2 },
+          { id: 'Y', dur: 1.2 },
+        ],
+        expected: [['A', 1], ['B', 2], ['X', 3], ['Y', 4]],
+      },
+      {
+        name: 'preserves preferred slot when all voices already fit',
+        clips: [1, 1, 2, 1],
+        specs: [
+          { id: 'X', dur: 1, overflowOrder: 0 },
+          { id: 'A', dur: 1 },
+          { id: 'B', dur: 1, clipIndex: 2 },
+          { id: 'Y', dur: 1 },
+        ],
+        expected: [['A', 1], ['B', 2], ['X', 3], ['Y', 4]],
+      },
+    ];
+    for (const c of cases) {
+      assert.deepEqual(schedule(c.clips, c.specs), c.expected, c.name);
+    }
+  });
+
+  it('preserves main timing on already-ordered tracks without deferred overflow', () => {
+    const timed = schedule([3, 2, 2], [
+      { id: 'S1', dur: 0.8 },
+      { id: 'S2', dur: 2.5 },
+      { id: 'B', dur: 1.2, clipIndex: 2 },
+      { id: 'X', dur: 1.5, overflowOrder: 0 },
+    ]);
+    assert.deepEqual(timed, [['S1', 0], ['S2', 3], ['B', 5.5], ['X', 6.7]]);
   });
 
   it('preserves fallback sfx timing independently of reordered speech', () => {
@@ -89,6 +188,25 @@ describe('planSequentialAudioTimings', () => {
         { id: 'A', dur: aDur, clipIndex: 0 },
       ]);
       assert.deepEqual(timed, [['B', 0], ['C', 1], ['A', 0], ['Y', 0.5], ['X', aDur]]);
+    }
+  });
+
+  it('matches main fallback sfx timing when bound voices are supplied in reverse shot order', () => {
+    for (const clipDur of [1, 2]) {
+      const timed = schedule([clipDur, clipDur], [
+        { id: 'B', dur: 0.32, clipIndex: 1 },
+        { id: 'S1', dur: 0.32, role: 'sfx' },
+        { id: 'S2', dur: 0.32, role: 'sfx' },
+        { id: 'S3', dur: 1, role: 'sfx' },
+        { id: 'A', dur: 0.32, clipIndex: 0 },
+      ]);
+      assert.deepEqual(timed, [
+        ['A', 0],
+        ['S1', 0],
+        ['S2', clipDur],
+        ['S3', 0.5],
+        ['B', clipDur],
+      ], `clipDur=${clipDur}s`);
     }
   });
 });
