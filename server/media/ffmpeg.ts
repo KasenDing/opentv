@@ -38,6 +38,7 @@ export interface MediaProbeResult {
   videoDurationSec?: number;
   audioDurationSec?: number;
   videoStartSec?: number; // relative to the start of the file
+  audioStartSec?: number;
   rotation?: number;
   width: number;
   height: number;
@@ -179,6 +180,8 @@ export function buildSrtFromShots(
   return buildSrtFromCues(cues);
 }
 
+const streamEnd = (d?: number, o?: number, fb = 0) => d && d > 0 ? d + (o ?? 0) : fb;
+
 function clipSpan(c: StitchClipInput, p: MediaProbeResult | undefined, keep: boolean, hasTr: boolean): [number, number] | undefined {
   const s = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
   const ts = c.trimStartSec ?? 0, t0 = Math.max(0, ts);
@@ -187,7 +190,7 @@ function clipSpan(c: StitchClipInput, p: MediaProbeResult | undefined, keep: boo
   const pic = p && (p.videoDurationSec && p.videoDurationSec > 0 ? p.videoDurationSec : p.durationSec);
   if (!pic || !(pic > 0)) return req !== undefined ? [req, req] : undefined;
   let v = Math.min(Math.max(0, pic + (p.videoStartSec ?? 0) - t0) / s, req ?? Infinity), a = v;
-  const ad = p.audioDurationSec && p.audioDurationSec > 0 ? p.audioDurationSec : p.durationSec;
+  const ad = streamEnd(p.audioDurationSec, p.audioStartSec, p.durationSec);
   if (keep && p.hasAudio && c.muted !== true && !hasTr && ad > 0) {
     const cd = Math.min(Math.max(0, ad - t0) / s, req ?? Infinity);
     if (tr !== undefined) v = Math.max(v, cd);
@@ -207,8 +210,7 @@ export async function buildEditorSrt(
   const durs: number[] = [];
   for (const [i, c] of clips.entries()) {
     signal?.throwIfAborted();
-    if (c.durationSec && c.durationSec > 0) { durs.push(c.durationSec); continue; }
-    if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) { durs.push(3); continue; }
+    if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) { durs.push(c.durationSec && c.durationSec > 0 ? c.durationSec : 3); continue; }
     const f = path.resolve(c.path);
     let p = sourceProbes.get(f);
     if (!p) {
@@ -218,7 +220,7 @@ export async function buildEditorSrt(
     const d = p && clipSpan(c, p, options?.keepClipAudio === true, hasTr);
     if (p && d && d[1] > 0) { sourceProbes.set(f, p); durs.push(d[1]); }
     else {
-      const fb = shots[i]?.durationSec;
+      const fb = c.durationSec && c.durationSec > 0 ? c.durationSec : shots[i]?.durationSec;
       if (!fb || fb <= 0) throw new Error(`Cannot determine duration for subtitle clip ${i + 1}`);
       durs.push(fb);
     }
@@ -319,19 +321,28 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
   const v = streams.find(s => s.codec_type === 'video' && (!ignoreCoverArt || s.disposition?.attached_pic !== 1));
   const a = streams.find(s => s.codec_type === 'audio');
   const img = IMAGE_EXTENSIONS.has(ext) || Boolean(demuxer);
-  const fs0 = Number(parsed.format?.start_time) || 0, vs0 = Number(v?.start_time);
-  const pEnd = async (sel: 'v:0' | 'a:0', off: number) => {
-    try { return parsePacketEnd((await execFileAsync(ffprobe, ['-v', 'quiet', '-select_streams', sel, '-show_entries', 'packet=pts_time,dts_time,duration_time', '-of', 'csv=p=0', ...tail], opts)).stdout, off); }
-    catch { signal?.throwIfAborted(); return undefined; }
+  const fs0 = Number(parsed.format?.start_time) || 0;
+  const stEnd = async (sel: 'v:0' | 'a:0', s: typeof v, allow: boolean, miss: boolean) => {
+    if (!s) return undefined;
+    const s0 = Number(s.start_time), rawN = Number(s.duration);
+    const n = rawN > 0 && Number.isFinite(rawN) ? rawN : undefined;
+    const tag = n ? undefined : streamDurationSec(s);
+    let pkt: number | undefined;
+    if (allow && !n && ((miss && !tag) || (tag && (s0 || fs0)))) {
+      try { pkt = parsePacketEnd((await execFileAsync(ffprobe, ['-v', 'quiet', '-select_streams', sel, '-show_entries', 'packet=pts_time,dts_time,duration_time', '-of', 'csv=p=0', ...tail], opts)).stdout, Number.isFinite(s0) ? s0 : fs0); }
+      catch { signal?.throwIfAborted(); }
+    }
+    const d = n ?? pkt ?? tag;
+    return d ? { d, o: n || pkt ? (s0 - fs0) || 0 : 0 } : undefined;
   };
-  const vDur = streamDurationSec(v) ?? (!img && v && v.disposition?.attached_pic !== 1 ? await pEnd('v:0', Number.isFinite(vs0) ? vs0 : 0) : undefined);
-  const aDur = streamDurationSec(a) ?? (!img && a && streams.filter(s => s.codec_type === 'audio').length > 1 ? await pEnd('a:0', fs0) : undefined);
-  const raw = Number(parsed.format?.duration) || Math.max(vDur ?? 0, aDur ?? 0);
+  const vp = await stEnd('v:0', v, !img && v?.disposition?.attached_pic !== 1, true);
+  const ap = await stEnd('a:0', a, !img, streams.filter(s => s.codec_type === 'audio').length > 1);
+  const raw = Number(parsed.format?.duration) || Math.max(vp ? vp.d + vp.o : 0, ap ? ap.d + ap.o : 0);
   const rot = v?.side_data_list?.find(item => Number.isFinite(item.rotation))?.rotation;
   return {
     durationSec: !img && Number.isFinite(raw) ? Number(raw.toFixed(3)) : 0,
-    ...(vDur ? { videoDurationSec: vDur, videoStartSec: (vs0 - fs0) || 0 } : {}),
-    ...(aDur ? { audioDurationSec: aDur } : {}),
+    ...(vp ? { videoDurationSec: vp.d, videoStartSec: vp.o } : {}),
+    ...(ap ? { audioDurationSec: ap.d, audioStartSec: ap.o } : {}),
     ...(rot && { rotation: rot }),
     width: v?.width ?? 0, height: v?.height ?? 0, hasAudio: Boolean(a), hasVideo: Boolean(v),
     videoCodec: v?.codec_name, audioCodec: a?.codec_name,
@@ -641,19 +652,22 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const requested = trimSourceDur !== undefined ? trimSourceDur / speed
         : clip.durationSec && clip.durationSec > 0 ? clip.durationSec : undefined;
       const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
-      // A trim can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
-      const end = Math.max(
-        trimSourceDur !== undefined && useOriginalAudio && !hasTransitions ? probe.audioDurationSec ?? probe.durationSec : 0,
-        (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0),
-      );
-      const available = end - Math.max(0, clip.trimStartSec ?? 0);
-      let seconds = Math.min(Math.max(0, available) / speed, requested ?? Infinity);
+      const t0 = Math.max(0, clip.trimStartSec ?? 0);
+      const vEnd = (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
+      const aEnd = streamEnd(probe.audioDurationSec, probe.audioStartSec, probe.durationSec);
+      const keepTail = useOriginalAudio && !hasTransitions && (trimSourceDur !== undefined || i + 1 < options.clips.length);
+      // A trim or non-final clip can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
+      const end = Math.max(keepTail ? aEnd : 0, vEnd);
+      let seconds = Math.min(Math.max(0, end - t0) / speed, requested ?? Infinity);
       let frames: number | undefined;
       if (trimSourceDur !== undefined && seconds > 0) {
         // Round cumulative cuts so fractional frames carry over to later trims.
         const startFrame = Math.round(trimSeconds * fps);
         trimSeconds += seconds;
         frames = Math.max(1, Math.round(trimSeconds * fps) - startFrame);
+        seconds = frames / fps;
+      } else if (keepTail && seconds > Math.min(Math.max(0, vEnd - t0) / speed, requested ?? Infinity) + 0.002) {
+        frames = Math.max(1, Math.ceil(seconds * fps - 1e-6));
         seconds = frames / fps;
       }
       const vf = buildClipVideoFilter(clip, width, height, fps, speed, frames);
@@ -662,7 +676,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
         args.push('-f', 'lavfi', '-t', String(silentDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
       }
 
-      if (trimSourceDur === undefined && requested !== undefined) args.push('-t', String(requested));
+      if (trimSourceDur === undefined && !frames && requested !== undefined) args.push('-t', String(requested));
 
       args.push('-vf', vf);
 

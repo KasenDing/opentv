@@ -634,4 +634,55 @@ describe('alignSequentialAudioTracks effective picture duration and shot boundar
     const overrideTrue = await executor.resolveEditorStitchInputs(project, saved, 'edit', undefined, undefined, true);
     assert.equal(overrideTrue.audioTracks[0].startSec, 2, 'override=true aligns to retained 2 s audio');
   });
+
+  it('accounts for audioStartSec, videoStartSec, and container durationSec in alignment and captions', async t => {
+    const probes = new Map<string, MediaProbeResult>([
+      ['delayed-audio.mp4', { durationSec: 1.5, videoDurationSec: 1, videoStartSec: 0, audioDurationSec: 0.45, audioStartSec: 1.05, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['late-audio.mp4', { durationSec: 3, videoDurationSec: 2, videoStartSec: 0, audioDurationSec: 2.5, audioStartSec: 0.5, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['late-video.mp4', { durationSec: 1.75, videoDurationSec: 1, videoStartSec: 0.75, audioDurationSec: 1, audioStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['overhang.mp4', { durationSec: 2, videoDurationSec: 1, videoStartSec: 0, audioDurationSec: 2, audioStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c2.mp4', { durationSec: 2, videoDurationSec: 2, videoStartSec: 0, width: 160, height: 90, hasAudio: false, hasVideo: true }],
+      ['A.wav', { durationSec: 0.7, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+    ]);
+    t.mock.method(ffmpegMedia, 'probeMedia', async (file: string) => {
+      const probe = probes.get(file) ?? probes.get(path.basename(file));
+      if (!probe) throw new Error(`unexpected probe: ${file}`);
+      return probe;
+    });
+
+    const delayedAligned = await ffmpegMedia.alignSequentialAudioTracks(
+      [{ path: 'delayed-audio.mp4', trimStartSec: 0, trimEndSec: 1.5 }, { path: 'c2.mp4' }],
+      [{ path: 'A.wav', role: 'voiceover', clipIndex: 1 }],
+      undefined,
+      { keepClipAudio: true },
+    );
+    assert.equal(delayedAligned[0].startSec, 1.5, '0.45s audio at 1.05s advances shot 2 to 1.5s');
+
+    const lateAudioAligned = await ffmpegMedia.alignSequentialAudioTracks(
+      [{ path: 'late-audio.mp4', trimStartSec: 0, trimEndSec: 3 }, { path: 'c2.mp4' }],
+      [{ path: 'A.wav', role: 'voiceover', clipIndex: 1 }],
+      undefined,
+      { keepClipAudio: true },
+    );
+    assert.equal(lateAudioAligned[0].startSec, 3, '2.5s audio at 0.5s advances shot 2 to 3s');
+
+    const shots = [{ dialogue: 'B', durationSec: 1 }, { dialogue: 'A', durationSec: 2 }];
+    for (const keepClipAudio of [true, false] as const) {
+      const lateVideoAligned = await ffmpegMedia.alignSequentialAudioTracks(
+        [{ path: 'late-video.mp4' }, { path: 'c2.mp4' }],
+        [{ path: 'A.wav', role: 'voiceover', clipIndex: 1 }],
+        undefined,
+        { keepClipAudio },
+      );
+      assert.equal(lateVideoAligned[0].startSec, 1.75, `late video align keepClipAudio=${keepClipAudio}`);
+      const lateVideoSrt = await buildEditorSrt(shots, [{ path: 'late-video.mp4' }, { path: 'c2.mp4' }], undefined, new Map(), { keepClipAudio });
+      assert.match(lateVideoSrt, /00:00:01,750 --> 00:00:03,600\nA/, `late video srt keepClipAudio=${keepClipAudio}`);
+    }
+
+    // Stored container durationSec must not mask a shorter picture when keepClipAudio=false.
+    const srtMuted = await buildEditorSrt(shots, [{ path: 'overhang.mp4', durationSec: 2 }, { path: 'c2.mp4', durationSec: 2 }], undefined, new Map(), { keepClipAudio: false });
+    assert.match(srtMuted, /00:00:01,000 --> 00:00:02,850\nA/, 'muted caption ignores container durationSec=2');
+    const srtRetained = await buildEditorSrt(shots, [{ path: 'overhang.mp4', durationSec: 2 }, { path: 'c2.mp4', durationSec: 2 }], undefined, new Map(), { keepClipAudio: true });
+    assert.match(srtRetained, /00:00:02,000 --> 00:00:03,850\nA/, 'retained caption follows 2s audio');
+  });
 });

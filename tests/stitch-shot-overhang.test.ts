@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { probeMedia, stitchClips } from '../server/media/ffmpeg.ts';
 import type { AssetRef, CanvasDocument } from '../shared/types.ts';
 import { createServer } from './fixtures/server.ts';
 import { makeValidPng, makeValidWav } from './fixtures/media.ts';
@@ -414,6 +415,101 @@ test('unused secondary audio stream does not delay shot 2 caption, picture, or d
         assert.equal(await frameColor(file, 1.15), 'blue', label + ' shot 2 picture after 1 s cut');
         assert.equal(audible(pcm, 1), 'A', label + ': A starts at 1 s');
         assert.equal(audible(pcm, 1.45), 'A', label + ': A tail at 1.45 s');
+      }
+    }
+  }
+});
+
+test('full-range trim preserves 0.45 s audio starting at 1.05 s with or without unused secondary audio', async t => {
+  const { project, media } = await fixture(t);
+  const clip2File = path.join(project.rootDir, media['2'].relativePath);
+  const toneA = path.join(project.rootDir, media.A.relativePath);
+  await writeFile(toneA, tone('A', 0.45));
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=1:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip2File]);
+
+  for (const unusedSecondary of [false, true] as const) {
+    const clip1File = path.join(project.rootDir, `assets/videos/delayed-045-${unusedSecondary}.mp4`);
+    await exec('ffmpeg', ['-y',
+      '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=1:r=24',
+      '-itsoffset', '1.05', '-i', toneA,
+      ...(unusedSecondary ? ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=44100:d=3'] : []),
+      '-map', '0:v:0', '-map', '1:a:0', ...(unusedSecondary ? ['-map', '2:a:0'] : []),
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', clip1File]);
+    const p = await probeMedia(clip1File);
+    assert.ok(Math.abs((p.audioStartSec ?? 0) - 1.05) <= 0.05, `audioStartSec=${p.audioStartSec}`);
+    assert.ok(Math.abs((p.audioDurationSec ?? 0) - 0.45) <= 0.05, `audioDurationSec=${p.audioDurationSec}`);
+
+    const outputPath = path.join(project.rootDir, `assets/videos/out-delayed-045-${unusedSecondary}.mp4`);
+    await stitchClips({
+      clips: [{ path: clip1File, trimStartSec: 0, trimEndSec: 1.5 }, { path: clip2File, muted: true, trimEndSec: 1 }],
+      outputPath, width: 160, height: 90, fps: 24,
+    });
+    const outProbe = await probeMedia(outputPath);
+    assert.ok(Math.abs(outProbe.durationSec - 2.5) <= 0.15, `unusedSecondary=${unusedSecondary} duration=${outProbe.durationSec}`);
+    assert.equal(await frameColor(outputPath, 1.35), 'red', `held frame before 1.5s (unusedSecondary=${unusedSecondary})`);
+    assert.equal(await frameColor(outputPath, 1.65), 'blue', `clip 2 after 1.5s (unusedSecondary=${unusedSecondary})`);
+    const { stdout: pcm } = await exec('ffmpeg', ['-v', 'error', '-i', outputPath, '-vn', '-ar', '8000',
+      '-ac', '1', '-f', 's16le', '-'], { encoding: 'buffer' });
+    assert.equal(audible(pcm, 0.8), '', `silent before 1.05s (unusedSecondary=${unusedSecondary})`);
+    assert.equal(audible(pcm, 1.05), 'A', `A starts at 1.05s (unusedSecondary=${unusedSecondary})`);
+    assert.equal(audible(pcm, 1.25), 'A', `A plays through 1.43s (unusedSecondary=${unusedSecondary})`);
+    assert.equal(audible(pcm, 1.6), '', `silent after 1.5s (unusedSecondary=${unusedSecondary})`);
+  }
+});
+
+test('late-starting MP4 and Matroska video keep shot 2 picture, dialogue, and caption aligned', async t => {
+  const { server, canvas, project, media } = await fixture(t);
+  const clip2File = path.join(project.rootDir, media['2'].relativePath);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=2:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip2File]);
+  await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', 0.7));
+
+  const cases = [
+    { ext: 'mp4', dur: 1, offset: 0.75 },
+    { ext: 'mkv', dur: 3, offset: 1 },
+    { ext: 'mkv', dur: 3, offset: 2 },
+  ] as const;
+
+  for (const { ext, dur, offset } of cases) {
+    const rel = `assets/videos/late-${dur}-${offset}.${ext}`;
+    const clip1File = path.join(project.rootDir, rel);
+    await exec('ffmpeg', ['-y',
+      '-f', 'lavfi', '-i', `anullsrc=channel_layout=mono:sample_rate=44100:d=${dur}`,
+      '-itsoffset', String(offset), '-f', 'lavfi', '-i', `color=c=red:s=160x90:d=${dur}:r=24`,
+      '-map', '1:v:0', '-map', '0:a:0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', clip1File]);
+    const shot2Start = dur + offset;
+    const caseMedia = {
+      ...media,
+      '1': { ...media['1'], relativePath: rel, name: path.basename(rel), durationSec: shot2Start },
+      '2': { ...media['2'], durationSec: 2 },
+      A: { ...media.A, durationSec: 0.7 },
+    };
+
+    for (const keepClipAudio of [true, false] as const) {
+      for (const mode of ['storyboard', 'canvas'] as const) {
+        const { doc, body } = stitchCase({
+          id: `late-${ext}-${dur}-${offset}-kca${keepClipAudio}-${mode}`,
+          shots: 'B- A2',
+          silent: 'B',
+          clips: '12',
+          voices: 'A',
+          entry: mode === 'storyboard' ? 'B' : 'C',
+          sub: 'B/A',
+          voice: '-/A',
+        }, canvas, caseMedia);
+        const { srt, pcm, file } = await renderOutput(server, doc, { ...body, keepClipAudio }, project.rootDir);
+        const label = `${ext} ${mode} (dur=${dur}s, offset=${offset}s, keepClipAudio=${keepClipAudio})`;
+        const cues = cueStartsMs(srt);
+        assert.deepEqual(cues.map(c => c.text), ['B', 'A'], label + ' caption texts');
+        assert.equal(cues[0].startMs, 0, label + ' shot 1 caption at 0 ms');
+        assert.ok(Math.abs(cues[1].startMs - shot2Start * 1000) <= 50, `${label} shot 2 caption at ${cues[1].startMs} ms (expected ~${shot2Start * 1000} ms)`);
+        assert.equal(await frameColor(file, shot2Start - 0.15), 'red', label + ' shot 1 picture before cut');
+        assert.equal(await frameColor(file, shot2Start + 0.15), 'blue', label + ' shot 2 picture after cut');
+        assert.equal(audible(pcm, shot2Start - 0.5), '', label + ': A must not play before cut');
+        assert.equal(audible(pcm, shot2Start), 'A', label + `: A starts at ${shot2Start} s`);
+        assert.equal(audible(pcm, shot2Start + 0.45), 'A', label + `: A tail at ${shot2Start + 0.45} s`);
       }
     }
   }
