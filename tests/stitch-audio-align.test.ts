@@ -352,7 +352,7 @@ describe('alignSequentialAudioTracks effective picture duration and shot boundar
       return probe;
     });
 
-    for (const [clip1, retainedStart] of [['c1-2s.mp4', 2], ['c1-tail.mp4', 1.35]] as const) {
+    for (const [clip1, retainedStart] of [['c1-2s.mp4', 2], ['c1-tail.mp4', 1.333]] as const) {
       const retained = await ffmpegMedia.alignSequentialAudioTracks(
         [{ path: clip1 }, { path: 'c2.mp4' }],
         [{ path: 'A-short.wav', role: 'voiceover', clipIndex: 1 }],
@@ -684,5 +684,66 @@ describe('alignSequentialAudioTracks effective picture duration and shot boundar
     assert.match(srtMuted, /00:00:01,000 --> 00:00:02,850\nA/, 'muted caption ignores container durationSec=2');
     const srtRetained = await buildEditorSrt(shots, [{ path: 'overhang.mp4', durationSec: 2 }, { path: 'c2.mp4', durationSec: 2 }], undefined, new Map(), { keepClipAudio: true });
     assert.match(srtRetained, /00:00:02,000 --> 00:00:03,850\nA/, 'retained caption follows 2s audio');
+  });
+
+  it('allocates held last-frame cuts cumulatively across repeated clips and keeps final captions inside picture end', async t => {
+    const probes = new Map<string, MediaProbeResult>([
+      ['c-1005.mp4', { durationSec: 1.005, videoDurationSec: 1, audioDurationSec: 1.005, videoStartSec: 0, audioStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c-1350.mp4', { durationSec: 1.35, videoDurationSec: 1, audioDurationSec: 1.35, videoStartSec: 0, audioStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c-final.mp4', { durationSec: 3, videoDurationSec: 2, audioDurationSec: 3, videoStartSec: 0, audioStartSec: 0, width: 160, height: 90, hasAudio: true, hasVideo: true }],
+      ['c2.mp4', { durationSec: 2, videoDurationSec: 2, videoStartSec: 0, width: 160, height: 90, hasAudio: false, hasVideo: true }],
+      ['A.wav', { durationSec: 0.5, width: 0, height: 0, hasAudio: true, hasVideo: false }],
+    ]);
+    t.mock.method(ffmpegMedia, 'probeMedia', async (file: string) => {
+      const probe = probes.get(file) ?? probes.get(path.basename(file));
+      if (!probe) throw new Error(`unexpected probe: ${file}`);
+      return probe;
+    });
+
+    const cueMs = (srt: string) => [...srt.matchAll(/(\d+):(\d+):(\d+),(\d+) --> (\d+):(\d+):(\d+),(\d+)\n([^\r\n]+)/g)]
+      .map(m => ({
+        start: (Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])) * 1000 + Number(m[4]),
+        end: (Number(m[5]) * 3600 + Number(m[6]) * 60 + Number(m[7])) * 1000 + Number(m[8]),
+        text: m[9],
+      }));
+
+    for (const [label, file, count, targetDur, fps] of [
+      ['12x1.005s@24fps', 'c-1005.mp4', 12, 1.005, 24],
+      ['16x1.35s@24fps', 'c-1350.mp4', 16, 1.35, 24],
+      ['12x1.005s@30fps', 'c-1005.mp4', 12, 1.005, 30],
+    ] as const) {
+      const clips = Array.from({ length: count }, () => ({ path: file }));
+      const shots = Array.from({ length: count }, (_, i) => ({ dialogue: `S${i + 1}`, durationSec: targetDur }));
+      const tracks = Array.from({ length: count }, (_, i) => ({ path: 'A.wav', role: 'voiceover' as const, clipIndex: i }));
+      const srt = await buildEditorSrt(shots, clips, undefined, new Map(), { keepClipAudio: true, fps });
+      const cues = cueMs(srt);
+      const aligned = await ffmpegMedia.alignSequentialAudioTracks(clips, tracks, undefined, { keepClipAudio: true, fps });
+      const expectedFrames: number[] = [];
+      let total = 0;
+      for (let i = 0; i < count - 1; i++) {
+        total += targetDur;
+        expectedFrames.push(Math.round(total * fps));
+      }
+      assert.equal(cues.length, count, label);
+      assert.equal(cues[0].start, 0, label + ' cue 0');
+      assert.equal(aligned[0].startSec, 0, label + ' audio 0');
+      for (let i = 1; i < count; i++) {
+        const expectedMs = Math.round(expectedFrames[i - 1] * 1000 / fps);
+        assert.equal(cues[i].start, expectedMs, `${label} cue ${i}`);
+        assert.equal(aligned[i].startSec, Number((expectedFrames[i - 1] / fps).toFixed(3)), `${label} audio ${i}`);
+        assert.ok(Math.abs(cues[i].start - i * targetDur * 1000) <= 1000 / (2 * fps) + 1, `${label} drift at ${i}`);
+      }
+    }
+
+    // Untrimmed final clip with longer audio must not push its caption past the 4 s picture end.
+    const finalSrt = await buildEditorSrt(
+      [{ dialogue: 'B', durationSec: 2 }, { dialogue: 'A', durationSec: 3 }],
+      [{ path: 'c2.mp4' }, { path: 'c-final.mp4' }],
+      undefined,
+      new Map(),
+      { keepClipAudio: true, fps: 24 },
+    );
+    const finalCues = cueMs(finalSrt);
+    assert.deepEqual(finalCues.map(c => [c.text, c.start, c.end]), [['B', 0, 1850], ['A', 2000, 3850]]);
   });
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -512,5 +512,90 @@ test('late-starting MP4 and Matroska video keep shot 2 picture, dialogue, and ca
         assert.equal(audible(pcm, shot2Start + 0.45), 'A', label + `: A tail at ${shot2Start + 0.45} s`);
       }
     }
+  }
+});
+
+test('repeated clips with slight retained audio overhang stay locked to decoded cuts within one frame', async t => {
+  const { server, canvas, project, media } = await fixture(t);
+  await writeFile(path.join(project.rootDir, media.B.relativePath), tone('B', 0.45));
+  await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', 0.6));
+  const audibleAt = (pcm: Buffer, startSec: number) => audible(pcm, Math.round(startSec * 8000) / 8000);
+  const fps = 24;
+  const maxDriftMs = 1000 / fps;
+
+  for (const [label, count, audioDur, midIdx] of [
+    ['12x1.005s', 12, 1.005, 5],
+    ['16x1.35s', 16, 1.35, 7],
+  ] as const) {
+    const redFile = path.join(project.rootDir, `assets/videos/rep-${count}-red.mp4`);
+    const blueFile = path.join(project.rootDir, `assets/videos/rep-${count}-blue.mp4`);
+    for (const [dest, color] of [[redFile, 'red'], [blueFile, 'blue']] as const) {
+      await exec('ffmpeg', ['-y',
+        '-f', 'lavfi', '-i', `color=c=${color}:s=160x90:d=1:r=${fps}`,
+        '-f', 'lavfi', '-i', `anullsrc=channel_layout=mono:sample_rate=44100:d=${audioDur}`,
+        '-map', '0:v:0', '-map', '1:a:0',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', dest]);
+    }
+    const videoNodes: CanvasDocument['nodes'] = [];
+    for (let i = 0; i < count; i++) {
+      const rel = `assets/videos/rep-${count}-${i}.mp4`;
+      await copyFile(i % 2 === 0 ? redFile : blueFile, path.join(project.rootDir, rel));
+      videoNodes.push({
+        id: `v${i}`, type: 'video', position: { x: i * 100, y: 0 },
+        data: {
+          nodeType: 'video', label: `v${i}`, status: 'completed',
+          outputAssets: [{ id: `va${i}`, kind: 'video', relativePath: rel, name: path.basename(rel), createdAt: '', durationSec: audioDur }],
+        },
+      });
+    }
+    const audioNodes: CanvasDocument['nodes'] = [
+      { id: 'aB', type: 'audio', position: { x: 0, y: 200 }, data: { nodeType: 'audio', label: 'aB', status: 'completed', outputAssets: [{ ...media.B, durationSec: 0.45 }] } },
+      { id: 'aA', type: 'audio', position: { x: 200, y: 200 }, data: { nodeType: 'audio', label: 'aA', status: 'completed', outputAssets: [{ ...media.A, durationSec: 0.6 }] } },
+    ];
+    const lastIdx = count - 1;
+    const scriptNode: CanvasDocument['nodes'][number] = {
+      id: 's0', type: 'script', position: { x: 0, y: 400 },
+      data: {
+        nodeType: 'script', label: 's0', status: 'completed',
+        scriptShots: videoNodes.map((v, i) => ({
+          id: `sh${i}`, index: i + 1, title: '', scene: '', visualPrompt: '', durationSec: audioDur, dialogue: `S${i + 1}`,
+          videoNodeId: v.id,
+          ...(i === midIdx ? { audioNodeId: 'aB' } : i === lastIdx ? { audioNodeId: 'aA' } : {}),
+        })),
+      },
+    };
+    const doc: CanvasDocument = { ...canvas, nodes: [...videoNodes, ...audioNodes, scriptNode], edges: [] };
+    const clipPaths = videoNodes.map(n => n.data.outputAssets![0].relativePath);
+    const audioPaths = [media.B.relativePath, media.A.relativePath];
+    const { srt, pcm, file } = await renderOutput(server, doc, {
+      clipPaths, audioPaths, generateSrt: true, fps, keepClipAudio: true,
+    }, project.rootDir);
+
+    const { stdout: rgb } = await exec('ffmpeg', [
+      '-v', 'error', '-i', file, '-vf', 'scale=1:1:flags=area', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+    ], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
+    const totalFrames = Math.floor(rgb.length / 3);
+    const isRed = (f: number) => rgb[f * 3] > rgb[f * 3 + 2];
+    const cutFrames: number[] = [];
+    for (let f = 1; f < totalFrames; f++) {
+      if (isRed(f) !== isRed(f - 1)) cutFrames.push(f);
+    }
+    assert.equal(cutFrames.length, count - 1, `${label}: expected ${count - 1} color cuts, got ${cutFrames.length}`);
+
+    const cues = cueStartsMs(srt);
+    assert.equal(cues.length, count, `${label}: cue count`);
+    assert.equal(cues[0].startMs, 0, `${label}: cue 0 starts at 0 ms`);
+    for (let i = 1; i < count; i++) {
+      const cutMs = cutFrames[i - 1] * 1000 / fps;
+      const driftMs = Math.abs(cues[i].startMs - cutMs);
+      assert.ok(driftMs <= maxDriftMs, `${label}: cut ${i} cue ${cues[i].startMs}ms vs frame ${cutMs.toFixed(1)}ms (drift ${driftMs.toFixed(1)}ms)`);
+    }
+
+    const midCutSec = cutFrames[midIdx - 1] / fps;
+    const lastCutSec = cutFrames[lastIdx - 1] / fps;
+    assert.equal(audibleAt(pcm, midCutSec - 0.25), '', `${label}: B must not start before shot ${midIdx + 1}`);
+    assert.equal(audibleAt(pcm, midCutSec + 0.05), 'B', `${label}: B plays on shot ${midIdx + 1}`);
+    assert.equal(audibleAt(pcm, lastCutSec - 0.25), '', `${label}: A must not start before shot ${lastIdx + 1}`);
+    assert.equal(audibleAt(pcm, lastCutSec + 0.05), 'A', `${label}: A plays on shot ${lastIdx + 1}`);
   }
 });

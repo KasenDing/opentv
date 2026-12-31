@@ -181,22 +181,33 @@ export function buildSrtFromShots(
 }
 
 const streamEnd = (d?: number, o?: number, fb = 0) => d && d > 0 ? d + (o ?? 0) : fb;
+const optFps = (o?: { fps?: number }) => o?.fps && o.fps > 0 ? o.fps : 24;
 
-function clipSpan(c: StitchClipInput, p: MediaProbeResult | undefined, keep: boolean, hasTr: boolean): [number, number] | undefined {
+function clipSpan(
+  c: StitchClipInput, p: MediaProbeResult | undefined, keep: boolean, hasTr: boolean, nonFinal = true, st?: { f: number; t: number },
+): [number, number, number | undefined] | undefined {
   const s = c.speed !== undefined && Number.isFinite(c.speed) ? Math.max(0.5, Math.min(2, c.speed)) : 1;
   const ts = c.trimStartSec ?? 0, t0 = Math.max(0, ts);
   const tr = c.trimEndSec !== undefined && c.trimEndSec > 0 ? Math.max(0.2, c.trimEndSec - ts) : undefined;
   const req = tr !== undefined ? tr / s : c.durationSec && c.durationSec > 0 ? c.durationSec : undefined;
   const pic = p && (p.videoDurationSec && p.videoDurationSec > 0 ? p.videoDurationSec : p.durationSec);
-  if (!pic || !(pic > 0)) return req !== undefined ? [req, req] : undefined;
-  let v = Math.min(Math.max(0, pic + (p.videoStartSec ?? 0) - t0) / s, req ?? Infinity), a = v;
+  if (!pic || !(pic > 0)) return req !== undefined ? [req, req, undefined] : undefined;
+  let v = Math.min(Math.max(0, pic + (p.videoStartSec ?? 0) - t0) / s, req ?? Infinity), a = v, n: number | undefined;
   const ad = streamEnd(p.audioDurationSec, p.audioStartSec, p.durationSec);
-  if (keep && p.hasAudio && c.muted !== true && !hasTr && ad > 0) {
+  const kt = keep && p.hasAudio && c.muted !== true && !hasTr && (tr !== undefined || nonFinal);
+  if (kt && ad > 0) {
     const cd = Math.min(Math.max(0, ad - t0) / s, req ?? Infinity);
     if (tr !== undefined) v = Math.max(v, cd);
     a = Math.max(v, cd);
   }
-  return [v, a];
+  // Round cumulative cuts so fractional holds carry over instead of drifting.
+  if (st && a > 0 && (tr !== undefined || (kt && a > v + 0.002))) {
+    const f0 = Math.round(st.t * st.f);
+    st.t += a;
+    a = (n = Math.max(1, Math.round(st.t * st.f) - f0)) / st.f;
+    if (tr !== undefined) v = a;
+  }
+  return [v, a, n];
 }
 
 export async function buildEditorSrt(
@@ -204,9 +215,10 @@ export async function buildEditorSrt(
   clips: StitchClipInput[],
   signal?: AbortSignal,
   sourceProbes = new Map<string, MediaProbeResult>(),
-  options?: { keepClipAudio?: boolean },
+  options?: { keepClipAudio?: boolean; fps?: number },
 ): Promise<string> {
   const hasTr = clips.some((c, i) => i > 0 && Boolean(incomingTransition(c.transitionIn)));
+  const st = { f: optFps(options), t: 0 };
   const durs: number[] = [];
   for (const [i, c] of clips.entries()) {
     signal?.throwIfAborted();
@@ -217,7 +229,7 @@ export async function buildEditorSrt(
       try { p = await ffmpegMedia.probeMedia(f, signal); }
       catch { signal?.throwIfAborted(); }
     }
-    const d = p && clipSpan(c, p, options?.keepClipAudio === true, hasTr);
+    const d = p && clipSpan(c, p, options?.keepClipAudio === true, hasTr, i + 1 < clips.length, st);
     if (p && d && d[1] > 0) { sourceProbes.set(f, p); durs.push(d[1]); }
     else {
       const fb = c.durationSec && c.durationSec > 0 ? c.durationSec : shots[i]?.durationSec;
@@ -581,7 +593,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
 
   try {
     const normalizedPaths: string[] = [];
-    let trimSeconds = 0;
+    const st = { f: fps, t: 0 };
 
     for (let i = 0; i < options.clips.length; i++) {
       options.signal?.throwIfAborted();
@@ -652,24 +664,8 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const requested = trimSourceDur !== undefined ? trimSourceDur / speed
         : clip.durationSec && clip.durationSec > 0 ? clip.durationSec : undefined;
       const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
-      const t0 = Math.max(0, clip.trimStartSec ?? 0);
-      const vEnd = (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
-      const aEnd = streamEnd(probe.audioDurationSec, probe.audioStartSec, probe.durationSec);
-      const keepTail = useOriginalAudio && !hasTransitions && (trimSourceDur !== undefined || i + 1 < options.clips.length);
       // A trim or non-final clip can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
-      const end = Math.max(keepTail ? aEnd : 0, vEnd);
-      let seconds = Math.min(Math.max(0, end - t0) / speed, requested ?? Infinity);
-      let frames: number | undefined;
-      if (trimSourceDur !== undefined && seconds > 0) {
-        // Round cumulative cuts so fractional frames carry over to later trims.
-        const startFrame = Math.round(trimSeconds * fps);
-        trimSeconds += seconds;
-        frames = Math.max(1, Math.round(trimSeconds * fps) - startFrame);
-        seconds = frames / fps;
-      } else if (keepTail && seconds > Math.min(Math.max(0, vEnd - t0) / speed, requested ?? Infinity) + 0.002) {
-        frames = Math.max(1, Math.ceil(seconds * fps - 1e-6));
-        seconds = frames / fps;
-      }
+      const [, seconds, frames] = clipSpan(clip, probe, keepClipAudio, hasTransitions, i + 1 < options.clips.length, st) ?? [0, 0, undefined];
       const vf = buildClipVideoFilter(clip, width, height, fps, speed, frames);
       if (!useOriginalAudio) {
         const silentDur = frames ? seconds : Math.max(0.5, requested ?? (probe.durationSec || 5) / speed);
@@ -992,14 +988,15 @@ export async function alignSequentialAudioTracks(
   clips: StitchClipInput[],
   tracks: StitchAudioInput[],
   signal?: AbortSignal,
-  options?: { keepClipAudio?: boolean },
+  options?: { keepClipAudio?: boolean; fps?: number },
 ): Promise<StitchAudioInput[]> {
   if (!tracks.length) return [];
-  const keep = options?.keepClipAudio ?? true;
+  const keep = options?.keepClipAudio ?? true, st = { f: optFps(options), t: 0 };
   const hasTr = clips.some((c, i) => i > 0 && Boolean(incomingTransition(c.transitionIn)));
   const starts: number[] = [];
   let cursor = 0, endPic = 0;
-  for (const c of clips) {
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
     signal?.throwIfAborted();
     const s = Number(cursor.toFixed(3));
     starts.push(s);
@@ -1010,7 +1007,7 @@ export async function alignSequentialAudioTracks(
       let p: MediaProbeResult | undefined;
       try { p = await ffmpegMedia.probeMedia(c.path, signal); }
       catch { signal?.throwIfAborted(); }
-      [vDur, adv] = clipSpan(c, p, keep, hasTr) ?? [5, 5];
+      [vDur, adv] = clipSpan(c, p, keep, hasTr, i + 1 < clips.length, st) ?? [5, 5];
     }
     endPic = s + vDur;
     cursor += adv;
