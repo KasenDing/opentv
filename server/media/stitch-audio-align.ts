@@ -63,7 +63,7 @@ export function planSequentialAudioTimings(
     }
     return mx;
   };
-  const run = (comp: boolean, ord?: readonly number[]) => {
+  const run = (comp: boolean, ord?: readonly number[], packTail = false) => {
     const occ: S[] = [], out = Array<StitchAudioInput>(tr.length);
     let mg = 0, vi = 0, vs = 0, si = 0;
     const gap = (d: number, bef: number) => {
@@ -92,7 +92,8 @@ export function planSequentialAudioTimings(
         const p = st[t.preferredClipIndex], lim = t.fitBeforeClipIndex !== undefined ? st[t.fitBeforeClipIndex] : undefined;
         if (p !== undefined && (lim === undefined || Math.max(vs, p) + step <= lim + 1e-6)) ci = t.preferredClipIndex;
       }
-      const nx = st[vi], pck = cp || (ci === undefined && nx !== undefined && (Boolean(t.packBeforeNextClip) || (!ord && pk(i, nx, vs))));
+      const pt = packTail && Boolean(t.standalone) && Boolean(t.allowEarlierGap) && ci === undefined;
+      const nx = st[vi], pck = cp || pt || (ci === undefined && nx !== undefined && (Boolean(t.packBeforeNextClip) || (!ord && pk(i, nx, vs))));
       let s = Math.max(vs, pck ? vs : (ci !== undefined ? st[ci] : undefined) ?? nx ?? vs), ea = false;
       if ((cp || (t.allowEarlierGap && (ord ? true : rem(i, s) > tot + 1e-6))) && ci === undefined) {
         const g = gap(d, s);
@@ -126,9 +127,12 @@ export function planSequentialAudioTimings(
     || (b.drops === a.drops && (b.aud > a.aud + 1e-6 || (Math.abs(b.aud - a.aud) <= 1e-6 && (b.full > a.full || (b.full === a.full && b.saud > a.saud + 1e-6)))));
   let best = run(false), bs = score(best);
   if (bs.fit || !tr.some(t => t.allowEarlierGap || t.packBeforeNextClip)) return best;
-  const p2 = run(true), s2 = score(p2);
-  if (better(s2, bs)) { best = p2; bs = s2; }
-  if (bs.fit) return best;
+  // Try packing trailing narration immediately after ordered overflow before reordering it ahead of scripted lines.
+  for (const [cp, pt] of [[false, true], [true, false], [true, true]] as const) {
+    const p = run(cp, undefined, pt), sc = score(p);
+    if (better(sc, bs)) { best = p; bs = sc; }
+    if (bs.fit) return best;
+  }
   // Also try placing all overflow after trailing standalone tracks, ignoring non-voice tracks and preserving overflow order.
   const isSeq = (t: StitchAudioInput) => t.startSec === undefined && t.role !== 'bgm' && t.role !== 'sfx';
   const def0 = tr.findIndex(t => t.packBeforeNextClip && isSeq(t));

@@ -384,6 +384,25 @@ describe('planSequentialAudioTimings', () => {
       { id: 'Y', dur: 1 },
       { id: 'X', dur: 1, overflowOrder: 0 },
     ]), [['B', 2], ['X', 3], ['Y', 4], ['Z', 5]]);
+
+    // 3s + 4s + 2s clips with X, B, Z, C, Y and Z, B, X, C, Y: pack trailing narration after ordered overflow
+    // so all five play in full (B at 0, X at 1, Z at 4, C at 5, Y at 8) without dropping Z or truncating X.
+    for (const order of ['XBZCY', 'ZBXCY'] as const) {
+      for (const yDur of [0.5, 1] as const) {
+        const all: Spec[] = [
+          { id: 'X', dur: 3, overflowOrder: 0 },
+          { id: 'B', dur: 1, clipIndex: 0 },
+          { id: 'Z', dur: 1, overflowOrder: 1 },
+          { id: 'C', dur: 3 },
+          { id: 'Y', dur: yDur },
+        ];
+        assert.deepEqual(
+          schedule([3, 4, 2], [...order].map(id => all.find(s => s.id === id)!)),
+          [['B', 0], ['X', 1], ['Z', 4], ['C', 5], ['Y', 8]],
+          `${order} Y=${yDur}`,
+        );
+      }
+    }
   });
 });
 

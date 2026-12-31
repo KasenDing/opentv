@@ -843,3 +843,61 @@ test('reordered overflow after final bound voice lets standalone narration use e
     assert.equal(audible(pcm, 5.8), 'Z', `${mode}: Z full through 5.98 s`);
   }
 });
+
+test('trailing narration packs after ordered overflow so X, B, Z, C, Y and Z, B, X, C, Y play all five in full', async t => {
+  const { server, canvas, project, media } = await fixture(t);
+  for (const [k, d, col] of [['1', 3, 'red'], ['2', 4, 'blue'], ['3', 2, 'green']] as const) {
+    await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=${col}:s=160x90:d=${d}:r=24`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media[k].relativePath)]);
+  }
+  const durs = { B: 1, X: 3, Z: 1, C: 3, Y: 1 } as const;
+  for (const [k, d] of Object.entries(durs) as Array<[keyof typeof durs, number]>) {
+    await writeFile(path.join(project.rootDir, media[k].relativePath), tone(k, d));
+  }
+  for (const seq of [['X', 'B', 'Z', 'C', 'Y'], ['Z', 'B', 'X', 'C', 'Y']] as const) {
+    for (const mode of ['storyboard', 'canvas'] as const) {
+      const doc: CanvasDocument = {
+        ...canvas,
+        edges: [],
+        nodes: [
+          ...(['1', '2', '3'] as const).map((k, i) => ({
+            id: `v${k}`, type: 'video' as const, position: { x: i * 200, y: 0 },
+            data: { nodeType: 'video' as const, label: `v${k}`, status: 'completed' as const, outputAssets: [{ ...media[k], durationSec: [3, 4, 2][i] }] },
+          })),
+          ...seq.map((k, i) => ({
+            id: `a${k}`, type: 'audio' as const, position: { x: i * 160, y: 200 },
+            data: { nodeType: 'audio' as const, label: `a${k}`, status: 'completed' as const, outputAssets: [{ ...media[k], durationSec: durs[k] }] },
+          })),
+          {
+            id: 's0', type: 'script', position: { x: 0, y: 400 },
+            data: {
+              nodeType: 'script', label: 's0', status: 'completed',
+              scriptShots: [
+                { id: 's1', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 3, dialogue: 'Shot1', videoNodeId: 'v1', audioNodeId: 'aB' },
+                { id: 's2', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 4, dialogue: 'Shot2', videoNodeId: 'v2' },
+                { id: 's3', index: 3, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'Shot3', videoNodeId: 'v3' },
+                { id: 's4', index: 4, title: '', scene: '', visualPrompt: '', durationSec: 3, dialogue: 'OverX', audioNodeId: 'aX' },
+                { id: 's5', index: 5, title: '', scene: '', visualPrompt: '', durationSec: 1, dialogue: 'OverZ', audioNodeId: 'aZ' },
+              ],
+            },
+          },
+        ],
+      };
+      const body = mode === 'storyboard'
+        ? { clipPaths: ['1', '2', '3'].map(k => media[k].relativePath), audioPaths: seq.map(k => media[k].relativePath), generateSrt: true }
+        : { generateSrt: true };
+      const label = `${seq.join('')} ${mode}`;
+      const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+      assert.equal(audible(pcm, 0), 'B', `${label}: B starts at 0 s`);
+      assert.equal(audible(pcm, 0.8), 'B', `${label}: B full through 0.98 s`);
+      assert.equal(audible(pcm, 1), 'X', `${label}: X starts at 1 s`);
+      assert.equal(audible(pcm, 3.8), 'X', `${label}: X full through 3.98 s`);
+      assert.equal(audible(pcm, 4), 'Z', `${label}: Z follows X at 4 s`);
+      assert.equal(audible(pcm, 4.8), 'Z', `${label}: Z full through 4.98 s`);
+      assert.equal(audible(pcm, 5), 'C', `${label}: C starts at 5 s`);
+      assert.equal(audible(pcm, 7.8), 'C', `${label}: C full through 7.98 s`);
+      assert.equal(audible(pcm, 8), 'Y', `${label}: Y starts at 8 s`);
+      assert.equal(audible(pcm, 8.8), 'Y', `${label}: Y full through 8.98 s`);
+    }
+  }
+});
