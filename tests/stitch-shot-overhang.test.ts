@@ -791,3 +791,55 @@ test('mixed deferred/ordered overflow keeps X before Z and trailing non-voice tr
     }
   }
 });
+
+test('reordered overflow after final bound voice lets standalone narration use earlier gap', async t => {
+  const { server, canvas, project, media } = await fixture(t);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=2:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media['1'].relativePath)]);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=4:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media['2'].relativePath)]);
+
+  const durs = { B: 1.5, Z: 0.5, Y: 2, X: 2 } as const;
+  for (const [k, d] of Object.entries(durs) as Array<[keyof typeof durs, number]>) {
+    await writeFile(path.join(project.rootDir, media[k].relativePath), tone(k, d));
+  }
+  const keys = ['B', 'Z', 'Y', 'X'] as const;
+  for (const mode of ['storyboard', 'canvas'] as const) {
+    const doc: CanvasDocument = {
+      ...canvas,
+      edges: [],
+      nodes: [
+        { id: 'v1', type: 'video', position: { x: 0, y: 0 }, data: { nodeType: 'video', label: 'v1', status: 'completed', outputAssets: [{ ...media['1'], durationSec: 2 }] } },
+        { id: 'v2', type: 'video', position: { x: 300, y: 0 }, data: { nodeType: 'video', label: 'v2', status: 'completed', outputAssets: [{ ...media['2'], durationSec: 4 }] } },
+        ...keys.map((k, i) => ({
+          id: `a${k}`, type: 'audio' as const, position: { x: i * 160, y: 200 },
+          data: { nodeType: 'audio' as const, label: `a${k}`, status: 'completed' as const, outputAssets: [{ ...media[k], durationSec: durs[k] }] },
+        })),
+        {
+          id: 's0', type: 'script', position: { x: 0, y: 400 },
+          data: {
+            nodeType: 'script', label: 's0', status: 'completed',
+            scriptShots: [
+              { id: 's1', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'Shot1' },
+              { id: 's2', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 4, dialogue: 'Shot2', videoNodeId: 'v2', audioNodeId: 'aB' },
+              { id: 's3', index: 3, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'OverX', audioNodeId: 'aX' },
+              { id: 's4', index: 4, title: '', scene: '', visualPrompt: '', durationSec: 0.5, dialogue: 'OverZ', audioNodeId: 'aZ' },
+            ],
+          },
+        },
+      ],
+    };
+    const body = mode === 'storyboard'
+      ? { clipPaths: [media['1'].relativePath, media['2'].relativePath], audioPaths: keys.map(k => media[k].relativePath), generateSrt: true }
+      : { generateSrt: true };
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    assert.equal(audible(pcm, 0), 'Y', `${mode}: Y uses opening gap at 0 s`);
+    assert.equal(audible(pcm, 1.8), 'Y', `${mode}: Y full through 1.98 s`);
+    assert.equal(audible(pcm, 2), 'B', `${mode}: B aligned to shot 2 at 2 s`);
+    assert.equal(audible(pcm, 3.3), 'B', `${mode}: B full through 3.48 s`);
+    assert.equal(audible(pcm, 3.5), 'X', `${mode}: X precedes Z at 3.5 s`);
+    assert.equal(audible(pcm, 5.3), 'X', `${mode}: X full through 5.48 s`);
+    assert.equal(audible(pcm, 5.5), 'Z', `${mode}: Z follows X at 5.5 s`);
+    assert.equal(audible(pcm, 5.8), 'Z', `${mode}: Z full through 5.98 s`);
+  }
+});

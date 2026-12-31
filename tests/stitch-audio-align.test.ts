@@ -368,6 +368,22 @@ describe('planSequentialAudioTimings', () => {
       { id: 'Y', dur: 3 },
     ]);
     assert.deepEqual(noOverlap, [['B', 0], ['X', 3.5], ['Y', 0.5]]);
+
+    // Reordered overflow after the final bound voice (B, Z, Y, X) lets Y use [0, 2 s) so all four play in full.
+    assert.deepEqual(schedule([2, 4], [
+      { id: 'B', dur: 1.5, clipIndex: 1 },
+      { id: 'Z', dur: 0.5, overflowOrder: 1 },
+      { id: 'Y', dur: 2 },
+      { id: 'X', dur: 2, overflowOrder: 0 },
+    ]), [['B', 2], ['X', 3.5], ['Y', 0], ['Z', 5.5]]);
+
+    // When all four already fit after the 2 s cut, Y stays in sequence instead of jumping to 0 s.
+    assert.deepEqual(schedule([2, 4], [
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Z', dur: 0.5, overflowOrder: 1 },
+      { id: 'Y', dur: 1 },
+      { id: 'X', dur: 1, overflowOrder: 0 },
+    ]), [['B', 2], ['X', 3], ['Y', 4], ['Z', 5]]);
   });
 });
 

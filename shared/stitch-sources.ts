@@ -171,7 +171,7 @@ export function orderStitchAudioTracks<T extends StitchOrderableAudioTrack>(
       } else if (t.overflowOrder !== undefined) { mv.add(i); ge = true; go++; }
       else { gap.push({ t, s: pc + 1 + go++ }); }
     }
-    const r = ro(mv), hd = mv.size > 0;
+    const r = ro(mv), hd = r.size > 0;
     for (let i = 0; i < al.length; i++) {
       if (!mv.has(i) && i <= lb) continue;
       const t = al[i];
