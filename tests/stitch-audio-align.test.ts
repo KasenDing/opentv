@@ -41,7 +41,7 @@ function schedule(clips: number[], specs: Spec[]) {
     };
   });
   return planSequentialAudioTimings(clipStartTimes, totalClipSec, inputs, voiceDurs)
-    .map(track => [track.path.replace(/\.wav$/, ''), track.startSec]);
+    .map(track => [track.path.replace(/\.wav$/, ''), track.startSec] as const);
 }
 
 describe('planSequentialAudioTimings', () => {
@@ -298,6 +298,76 @@ describe('planSequentialAudioTimings', () => {
       { id: 'Y1', dur: 1.5 },
       { id: 'Y2', dur: 0.5 },
     ]), [['B', 1], ['X', 2], ['Y1', 4], ['Y2', 5.5]]);
+  });
+
+  it('preserves mixed overflow order, ignores non-voice clipIndex during tail swap, and avoids gap-placement overlap', () => {
+    // Mixed deferred X and already-ordered Z: X must always precede Z.
+    const mixed = new Map(schedule([1, 4], [
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Z', dur: 0.5, overflowOrder: 1 },
+      { id: 'Y', dur: 1.5 },
+    ]));
+    assert.equal(mixed.get('B'), 1);
+    assert.ok((mixed.get('X') as number) < (mixed.get('Z') as number), `X before Z: ${JSON.stringify([...mixed])}`);
+
+    const mixedWithTwo = new Map(schedule([1, 4], [
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Z', dur: 0.5, overflowOrder: 1 },
+      { id: 'Y', dur: 1.5 },
+      { id: 'C', dur: 0.5 },
+    ]));
+    assert.equal(mixedWithTwo.get('B'), 1);
+    assert.ok((mixedWithTwo.get('X') as number) < (mixedWithTwo.get('Z') as number), `X before Z with 2 standalones: ${JSON.stringify([...mixedWithTwo])}`);
+    assert.equal(mixedWithTwo.get('Y'), 2);
+    assert.equal(mixedWithTwo.get('C'), 3.5);
+
+    // Shot-indexed bgm, sfx, or explicitly timed tracks at start vs end must produce identical voice timings.
+    const base: Spec[] = [
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Y', dur: 1.5 },
+      { id: 'C', dur: 0.5 },
+    ];
+    for (const extra of [
+      { id: 'M', dur: 1, role: 'bgm' as const, clipIndex: 1 },
+      { id: 'F', dur: 0.5, role: 'sfx' as const, clipIndex: 1 },
+    ]) {
+      const voicesOf = (specs: Spec[]) => schedule([1, 4], specs).filter(([id]) => id !== extra.id);
+      const start = voicesOf([extra, ...base]);
+      const end = voicesOf([...base, extra]);
+      assert.deepEqual(end, start, `${extra.role} at end matches start`);
+      assert.deepEqual(end, [['B', 1], ['X', 4], ['Y', 2], ['C', 3.5]], `${extra.role} leaves Y/C full`);
+    }
+    const explicit: StitchAudioInput = { path: 'E.wav', role: 'voiceover', startSec: 0, clipIndex: 1 };
+    const runExplicit = (atStart: boolean) => {
+      const ordered = orderStitchAudioTracks(base);
+      const durs = new Map<number, number>();
+      const inputs: StitchAudioInput[] = ordered.map(t => ({
+        path: `${t.id}.wav`, role: 'voiceover',
+        ...(t.clipIndex !== undefined ? { clipIndex: t.clipIndex } : {}),
+        ...(t.packBeforeNextClip ? { packBeforeNextClip: true } : {}),
+        ...(t.packIfTruncated ? { packIfTruncated: true } : {}),
+        ...(t.allowEarlierGap ? { allowEarlierGap: true } : {}),
+        ...(t.standalone ? { standalone: true } : {}),
+      }));
+      const list = atStart ? [explicit, ...inputs] : [...inputs, explicit];
+      list.forEach((t, i) => { if (t.startSec === undefined) durs.set(i, base.find(b => `${b.id}.wav` === t.path)!.dur); });
+      return planSequentialAudioTimings([0, 1], 5, list, durs)
+        .filter(t => t.path !== 'E.wav')
+        .map(t => [t.path.replace(/\.wav$/, ''), t.startSec]);
+    };
+    assert.deepEqual(runExplicit(false), runExplicit(true), 'explicitly timed track at end matches start');
+    assert.deepEqual(runExplicit(false), [['B', 1], ['X', 4], ['Y', 2], ['C', 3.5]]);
+
+    // Early-gap placement in the reordered pass must not overlap moved deferred overflow.
+    const noOverlap = schedule([4, 1], [
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'B', dur: 0.5, clipIndex: 0 },
+      { id: 'Y', dur: 3 },
+    ]);
+    assert.deepEqual(noOverlap, [['B', 0], ['X', 3.5], ['Y', 0.5]]);
   });
 });
 

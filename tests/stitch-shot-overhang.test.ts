@@ -12,7 +12,7 @@ import { makeValidPng, makeValidWav } from './fixtures/media.ts';
 import { stitchCase } from './helpers/stitch-cases.ts';
 
 const exec = promisify(execFile);
-const tones = 'ABCXY';
+const tones = 'ABCXYZ';
 
 function tone(key: string, durationSec = 0.32) {
   const wav = makeValidWav(durationSec);
@@ -685,4 +685,109 @@ test('deferred overflow yields to trailing standalone narration that cannot fit 
   assert.equal(audible(o4.pcm, 2), 'X', 'ordered BXYC: X stays ahead of Y at 2 s');
   assert.equal(audible(o4.pcm, 3.8), 'X', 'ordered BXYC: X full through 3.98 s');
   assert.equal(audible(o4.pcm, 4), 'Y', 'ordered BXYC: Y follows X at 4 s');
+});
+
+test('mixed deferred/ordered overflow keeps X before Z and trailing non-voice tracks do not suppress narration', async t => {
+  const { server, canvas, project, media } = await fixture(t);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=1:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media['1'].relativePath)]);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=4:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media['2'].relativePath)]);
+
+  for (const [k, d] of [['X', 2], ['B', 1], ['Z', 0.5], ['Y', 1.5], ['C', 0.5]] as const) {
+    await writeFile(path.join(project.rootDir, media[k].relativePath), tone(k, d));
+  }
+  const baseVideo = [
+    { id: 'v1', type: 'video' as const, position: { x: 0, y: 0 }, data: { nodeType: 'video' as const, label: 'v1', status: 'completed' as const, outputAssets: [{ ...media['1'], durationSec: 1 }] } },
+    { id: 'v2', type: 'video' as const, position: { x: 300, y: 0 }, data: { nodeType: 'video' as const, label: 'v2', status: 'completed' as const, outputAssets: [{ ...media['2'], durationSec: 4 }] } },
+  ];
+
+  // Mixed deferred X and already-ordered Z with standalone Y: X must precede Z on both storyboard and canvas paths.
+  for (const mode of ['storyboard', 'canvas'] as const) {
+    const keys = ['X', 'B', 'Z', 'Y'] as const;
+    const durs: Record<string, number> = { X: 2, B: 1, Z: 0.5, Y: 1.5 };
+    const doc: CanvasDocument = {
+      ...canvas,
+      edges: [],
+      nodes: [
+        ...baseVideo,
+        ...keys.map((k, i) => ({
+          id: `a${k}`, type: 'audio' as const, position: { x: i * 160, y: 200 },
+          data: { nodeType: 'audio' as const, label: `a${k}`, status: 'completed' as const, outputAssets: [{ ...media[k], durationSec: durs[k] }] },
+        })),
+        {
+          id: 's0', type: 'script', position: { x: 0, y: 400 },
+          data: {
+            nodeType: 'script', label: 's0', status: 'completed',
+            scriptShots: [
+              { id: 's1', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 1, dialogue: 'Shot1' },
+              { id: 's2', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 4, dialogue: 'Shot2', videoNodeId: 'v2', audioNodeId: 'aB' },
+              { id: 's3', index: 3, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'OverX', audioNodeId: 'aX' },
+              { id: 's4', index: 4, title: '', scene: '', visualPrompt: '', durationSec: 0.5, dialogue: 'OverZ', audioNodeId: 'aZ' },
+            ],
+          },
+        },
+      ],
+    };
+    const body = mode === 'storyboard'
+      ? { clipPaths: [media['1'].relativePath, media['2'].relativePath], audioPaths: keys.map(k => media[k].relativePath), generateSrt: true }
+      : {};
+    const { pcm } = await renderOutput(server, doc, body, project.rootDir);
+    assert.equal(audible(pcm, 1), 'B', `${mode}: B at 1 s`);
+    assert.equal(audible(pcm, 2), 'X', `${mode}: X precedes Z at 2 s`);
+    assert.equal(audible(pcm, 3.5), 'X', `${mode}: X still audible at 3.5 s`);
+    assert.equal(audible(pcm, 4), 'Z', `${mode}: Z follows X at 4 s`);
+    assert.equal(audible(pcm, 4.5), 'Y', `${mode}: Y follows Z at 4.5 s`);
+  }
+
+  // Shot-indexed music/sfx at start vs end must keep B at 1 s, Y full (2..3.5 s), and C full (3.5..4 s).
+  for (const role of ['bgm', 'sfx'] as const) {
+    const extraPath = path.join(project.rootDir, `assets/audio/extra-${role}.wav`);
+    await writeFile(extraPath, makeValidWav(0.5));
+    const extraRef: AssetRef = { id: `e${role}`, kind: 'audio', relativePath: `assets/audio/extra-${role}.wav`, name: `extra-${role}.wav`, createdAt: '', durationSec: 0.5, role };
+    const extraNode: CanvasDocument['nodes'][number] = {
+      id: `aE${role}`, type: 'audio', position: { x: 800, y: 200 },
+      data: { nodeType: 'audio', label: `aE${role}`, status: 'completed', audioTrackKind: role, outputAssets: [extraRef] },
+    };
+    const baseAudio = (['X', 'B', 'Y', 'C'] as const).map((k, i) => ({
+      id: `a${k}`, type: 'audio' as const, position: { x: i * 160, y: 200 },
+      data: { nodeType: 'audio' as const, label: `a${k}`, status: 'completed' as const, outputAssets: [{ ...media[k], durationSec: { X: 2, B: 1, Y: 1.5, C: 0.5 }[k] }] },
+    }));
+    for (const atEnd of [false, true] as const) {
+      const order = atEnd ? [...baseAudio, extraNode] : [extraNode, ...baseAudio];
+      const doc: CanvasDocument = {
+        ...canvas,
+        edges: [],
+        nodes: [
+          ...baseVideo,
+          ...order,
+          {
+            id: 's0', type: 'script', position: { x: 0, y: 400 },
+            data: {
+              nodeType: 'script', label: 's0', status: 'completed',
+              scriptShots: [
+                { id: 's1', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 1, dialogue: 'Shot1' },
+                // Place shot-indexed non-voice track before s2 so s2 remains the bound owner of v2 while giving sE clipIndex=1.
+                { id: 'sE', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 0.5, dialogue: '', videoNodeId: 'v2', audioNodeId: `aE${role}` },
+                { id: 's2', index: 3, title: '', scene: '', visualPrompt: '', durationSec: 4, dialogue: 'Shot2', videoNodeId: 'v2', audioNodeId: 'aB' },
+                { id: 's3', index: 4, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'Over', audioNodeId: 'aX' },
+              ],
+            },
+          },
+        ],
+      };
+      const label = `${role} at ${atEnd ? 'end' : 'start'}`;
+      const { pcm } = await renderOutput(server, doc, {
+        clipPaths: [media['1'].relativePath, media['2'].relativePath],
+        audioPaths: order.map(n => n.data.outputAssets![0].relativePath),
+        generateSrt: true,
+      }, project.rootDir);
+      assert.equal(audible(pcm, 1), 'B', `${label}: B on shot 2 at 1 s`);
+      assert.equal(audible(pcm, 2), 'Y', `${label}: Y starts at 2 s`);
+      assert.equal(audible(pcm, 3.3), 'Y', `${label}: Y full through 3.48 s`);
+      assert.equal(audible(pcm, 3.5), 'C', `${label}: C starts at 3.5 s`);
+      assert.equal(audible(pcm, 3.8), 'C', `${label}: C full through 3.98 s`);
+      assert.equal(audible(pcm, 4), 'X', `${label}: X audible at 4 s`);
+    }
+  }
 });

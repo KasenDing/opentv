@@ -98,7 +98,14 @@ export function planSequentialAudioTimings(
         const g = gap(d, s);
         if (g !== undefined) { s = g; ea = true; occ.push({ start: g, end: g + step }); mg = g + step; }
       }
-      if (!ea) { occ.push({ start: s, end: s + step }); vs = s + step; if (!pck) vi = ci !== undefined ? Math.max(vi, ci + 1) : vi + 1; }
+      if (!ea) {
+        if (ord) {
+          for (const sp of [...occ].sort((a, b) => a.start - b.start)) {
+            if (sp.end > s + 1e-6 && sp.start < s + step - 1e-6) s = sp.end;
+          }
+        }
+        occ.push({ start: s, end: s + step }); vs = s + step; if (!pck) vi = ci !== undefined ? Math.max(vi, ci + 1) : vi + 1;
+      }
       if (t.standalone || t.allowEarlierGap) mg = Math.max(mg, s + step);
       out[i] = { ...t, startSec: Number(s.toFixed(3)), volume: t.volume ?? 1 };
     }
@@ -122,14 +129,17 @@ export function planSequentialAudioTimings(
   const p2 = run(true), s2 = score(p2);
   if (better(s2, bs)) { best = p2; bs = s2; }
   if (bs.fit) return best;
-  // Also try placing deferred overflow after trailing standalone tracks that could not fit an earlier gap.
-  const def = tr.flatMap((t, i) => t.packBeforeNextClip && t.startSec === undefined ? [i] : []);
-  const tail = def.length && tr.every((t, i) => i <= def[0] || t.clipIndex === undefined)
-    ? tr.flatMap((t, i) => i > def[0] && t.startSec === undefined && t.standalone && t.allowEarlierGap && t.clipIndex === undefined ? [i] : [])
+  // Also try placing all overflow after trailing standalone tracks, ignoring non-voice tracks and preserving overflow order.
+  const isSeq = (t: StitchAudioInput) => t.startSec === undefined && t.role !== 'bgm' && t.role !== 'sfx';
+  const def0 = tr.findIndex(t => t.packBeforeNextClip && isSeq(t));
+  const after = def0 >= 0 && tr.every((t, i) => i <= def0 || !isSeq(t) || t.clipIndex === undefined)
+    ? tr.flatMap((t, i) => i >= def0 && isSeq(t) ? [i] : [])
     : [];
+  const ov = after.filter(i => !(tr[i].standalone && tr[i].allowEarlierGap));
+  const tail = after.filter(i => Boolean(tr[i].standalone && tr[i].allowEarlierGap));
   if (tail.length) {
-    const slots = [...def, ...tail].sort((a, b) => a - b), moved = [...tail, ...def], ord = tr.map((_, i) => i);
-    slots.forEach((sl, k) => { ord[sl] = moved[k]; });
+    const moved = [...tail, ...ov], ord = tr.map((_, i) => i);
+    after.forEach((sl, k) => { ord[sl] = moved[k]; });
     for (const cp of [false, true]) {
       const p = run(cp, ord), sc = score(p);
       if (better(sc, bs)) { best = p; bs = sc; }
