@@ -23,22 +23,27 @@ export function hasMediaExtension(filename: string) {
   return mediaExtensions.has(/\.[^.\\/]+$/.exec(filename.toLowerCase())?.[0] ?? '');
 }
 
-// Terminal colors and erase-line commands use ESC [ or a single CSI byte. The sample may end mid-sequence.
-const terminalStyle = /(?:\x1b\[|\x9b)[\d;:]*(?:[mK]|$)|\x1b$/g;
+// Terminal control sequences use ESC [ or a single CSI byte. The sample may end mid-sequence.
+const terminalStyle = /(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|\x1b$/g;
+
+// Printable Windows-1252 bytes exclude C0 controls (except \0 and whitespace) and the five undefined C1 bytes.
+const windows1252Text = /^[\0\t\n\f\r -~\x80\x82-\x8c\x8e\x91-\x9c\x9e-\xff]*$/;
 
 function isTextSample(sample: Buffer, encoding: 'utf-8' | 'utf-16le') {
   try {
     // The last character may straddle the sample boundary. A literal U+FFFD
     // is valid text, so distinguish it from a decoding error.
     const text = new TextDecoder(encoding, { fatal: true }).decode(sample, { stream: true });
-    const plain = text.replace(terminalStyle, '').replace(/\0+$/, '');
+    const plain = text.replace(terminalStyle, '').replace(/\0+/g, '');
     if (encoding === 'utf-16le' && /[\ufffe\uffff]/.test(plain)) return false;
     return !/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(plain);
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
-    // A Latin-1 diagnostic can contain accents and single-byte terminal controls.
-    return encoding === 'utf-8' &&
-      /^[\t\n\f\r -~\xa0-\xff]*\0*$/.test(sample.toString('latin1').replace(terminalStyle, ''));
+    if (encoding !== 'utf-8') return false;
+    // A Windows-1252 or Latin-1 diagnostic can contain smart punctuation, accents,
+    // embedded NULs, and single-byte terminal controls. Runs of 0xff are MPEG-TS stuffing.
+    const latin = sample.toString('latin1');
+    return !/\xff{4}/.test(latin) && windows1252Text.test(latin.replace(terminalStyle, ''));
   }
 }
 
