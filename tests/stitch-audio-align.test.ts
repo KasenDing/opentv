@@ -402,6 +402,19 @@ describe('planSequentialAudioTimings', () => {
           `${order} Y=${yDur}`,
         );
       }
+      // Reversed X=1, Z=3 durations: Z must also pack after X (B=0, X=1, Z=2, C=5, Y=8) instead of waiting for 3 s.
+      const rev: Spec[] = [
+        { id: 'X', dur: 1, overflowOrder: 0 },
+        { id: 'B', dur: 1, clipIndex: 0 },
+        { id: 'Z', dur: 3, overflowOrder: 1 },
+        { id: 'C', dur: 3 },
+        { id: 'Y', dur: 1 },
+      ];
+      assert.deepEqual(
+        schedule([3, 4, 2], [...order].map(id => rev.find(s => s.id === id)!)),
+        [['B', 0], ['X', 1], ['Z', 2], ['C', 5], ['Y', 8]],
+        `${order} X=1 Z=3`,
+      );
     }
   });
 });

@@ -63,6 +63,11 @@ export function planSequentialAudioTimings(
     }
     return mx;
   };
+  const isSeq = (t: StitchAudioInput) => t.startSec === undefined && t.role !== 'bgm' && t.role !== 'sfx';
+  const tailFree = (idx: number) => idx >= 0 && tr.every((t, i) => i <= idx || !isSeq(t) || t.clipIndex === undefined);
+  const def0 = tr.findIndex(t => t.packBeforeNextClip && isSeq(t));
+  const pk0 = def0 >= 0 ? def0 : tr.findIndex(t => t.packIfTruncated && isSeq(t));
+  const pkFree = tailFree(pk0);
   const run = (comp: boolean, ord?: readonly number[], packTail = false) => {
     const occ: S[] = [], out = Array<StitchAudioInput>(tr.length);
     let mg = 0, vi = 0, vs = 0, si = 0;
@@ -92,7 +97,7 @@ export function planSequentialAudioTimings(
         const p = st[t.preferredClipIndex], lim = t.fitBeforeClipIndex !== undefined ? st[t.fitBeforeClipIndex] : undefined;
         if (p !== undefined && (lim === undefined || Math.max(vs, p) + step <= lim + 1e-6)) ci = t.preferredClipIndex;
       }
-      const pt = packTail && Boolean(t.standalone) && Boolean(t.allowEarlierGap) && ci === undefined;
+      const pt = packTail && ci === undefined && ((pkFree && i >= pk0 && isSeq(t)) || (Boolean(t.standalone) && Boolean(t.allowEarlierGap)));
       const nx = st[vi], pck = cp || pt || (ci === undefined && nx !== undefined && (Boolean(t.packBeforeNextClip) || (!ord && pk(i, nx, vs))));
       let s = Math.max(vs, pck ? vs : (ci !== undefined ? st[ci] : undefined) ?? nx ?? vs), ea = false;
       if ((cp || (t.allowEarlierGap && (ord ? true : rem(i, s) > tot + 1e-6))) && ci === undefined) {
@@ -134,11 +139,7 @@ export function planSequentialAudioTimings(
     if (bs.fit) return best;
   }
   // Also try placing all overflow after trailing standalone tracks, ignoring non-voice tracks and preserving overflow order.
-  const isSeq = (t: StitchAudioInput) => t.startSec === undefined && t.role !== 'bgm' && t.role !== 'sfx';
-  const def0 = tr.findIndex(t => t.packBeforeNextClip && isSeq(t));
-  const after = def0 >= 0 && tr.every((t, i) => i <= def0 || !isSeq(t) || t.clipIndex === undefined)
-    ? tr.flatMap((t, i) => i >= def0 && isSeq(t) ? [i] : [])
-    : [];
+  const after = tailFree(def0) ? tr.flatMap((t, i) => i >= def0 && isSeq(t) ? [i] : []) : [];
   const ov = after.filter(i => !(tr[i].standalone && tr[i].allowEarlierGap));
   const tail = after.filter(i => Boolean(tr[i].standalone && tr[i].allowEarlierGap));
   if (tail.length) {
