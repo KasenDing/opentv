@@ -731,7 +731,7 @@ test('mixed deferred/ordered overflow keeps X before Z and trailing non-voice tr
     };
     const body = mode === 'storyboard'
       ? { clipPaths: [media['1'].relativePath, media['2'].relativePath], audioPaths: keys.map(k => media[k].relativePath), generateSrt: true }
-      : {};
+      : { generateSrt: true };
     const { pcm } = await renderOutput(server, doc, body, project.rootDir);
     assert.equal(audible(pcm, 1), 'B', `${mode}: B at 1 s`);
     assert.equal(audible(pcm, 2), 'X', `${mode}: X precedes Z at 2 s`);
