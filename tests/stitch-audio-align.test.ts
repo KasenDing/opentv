@@ -259,6 +259,46 @@ describe('planSequentialAudioTimings', () => {
       ], `clipDur=${clipDur}s`);
     }
   });
+
+  it('places deferred overflow after trailing standalone recordings that cannot fit an earlier gap without disturbing ordered overflow', () => {
+    // 1s + 4s clips: B stays at 1s; moving deferred X after Y1/Y2 keeps both standalones full and avoids dropping Y2.
+    assert.deepEqual(schedule([1, 4], [
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Y1', dur: 1.5 },
+      { id: 'Y2', dur: 0.5 },
+    ]), [['B', 1], ['X', 4], ['Y1', 2], ['Y2', 3.5]]);
+
+    assert.deepEqual(schedule([1, 4], [
+      { id: 'X', dur: 1.5, overflowOrder: 0 },
+      { id: 'B', dur: 1.5, clipIndex: 1 },
+      { id: 'Y1', dur: 1.5 },
+      { id: 'Y2', dur: 0.5 },
+    ]), [['B', 1], ['X', 4.5], ['Y1', 2.5], ['Y2', 4]]);
+
+    // Single 2s (1.98s rendered) standalone narration also plays in full when deferred X moves after it.
+    assert.deepEqual(schedule([1, 4], [
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Y1', dur: 2 },
+    ]), [['B', 1], ['X', 4], ['Y1', 2]]);
+
+    // When all four fit after the 1s cut, deferred X stays right after B.
+    assert.deepEqual(schedule([1, 4], [
+      { id: 'X', dur: 1, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Y1', dur: 1.5 },
+      { id: 'Y2', dur: 0.5 },
+    ]), [['B', 1], ['X', 2], ['Y1', 3], ['Y2', 4.5]]);
+
+    // Correctly ordered overflow already after bound dialogue is not moved behind trailing standalone narration.
+    assert.deepEqual(schedule([1, 4], [
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'X', dur: 2, overflowOrder: 0 },
+      { id: 'Y1', dur: 1.5 },
+      { id: 'Y2', dur: 0.5 },
+    ]), [['B', 1], ['X', 2], ['Y1', 4], ['Y2', 5.5]]);
+  });
 });
 
 describe('alignSequentialAudioTracks effective picture duration and shot boundaries', () => {

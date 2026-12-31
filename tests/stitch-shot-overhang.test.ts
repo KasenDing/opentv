@@ -521,7 +521,8 @@ test('repeated clips with slight retained audio overhang stay locked to decoded 
   await writeFile(path.join(project.rootDir, media.A.relativePath), tone('A', 0.6));
   const audibleAt = (pcm: Buffer, startSec: number) => audible(pcm, Math.round(startSec * 8000) / 8000);
   const fps = 24;
-  const maxDriftMs = 1000 / fps;
+  // Allow 1 frame plus 1 ms SRT timestamp rounding so exact 1-frame deltas do not trip IEEE-754 bounds.
+  const maxDriftMs = 1000 / fps + 1;
 
   for (const [label, count, audioDur, midIdx] of [
     ['12x1.005s', 12, 1.005, 5],
@@ -572,7 +573,7 @@ test('repeated clips with slight retained audio overhang stay locked to decoded 
     }, project.rootDir);
 
     const { stdout: rgb } = await exec('ffmpeg', [
-      '-v', 'error', '-i', file, '-vf', 'scale=1:1:flags=area', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+      '-v', 'error', '-i', file, '-vf', 'scale=1:1:flags=area', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
     ], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
     const totalFrames = Math.floor(rgb.length / 3);
     const isRed = (f: number) => rgb[f * 3] > rgb[f * 3 + 2];
@@ -585,11 +586,13 @@ test('repeated clips with slight retained audio overhang stay locked to decoded 
     const cues = cueStartsMs(srt);
     assert.equal(cues.length, count, `${label}: cue count`);
     assert.equal(cues[0].startMs, 0, `${label}: cue 0 starts at 0 ms`);
+    const bad: string[] = [];
     for (let i = 1; i < count; i++) {
       const cutMs = cutFrames[i - 1] * 1000 / fps;
       const driftMs = Math.abs(cues[i].startMs - cutMs);
-      assert.ok(driftMs <= maxDriftMs, `${label}: cut ${i} cue ${cues[i].startMs}ms vs frame ${cutMs.toFixed(1)}ms (drift ${driftMs.toFixed(1)}ms)`);
+      if (driftMs > maxDriftMs) bad.push(`cut ${i} cue ${cues[i].startMs}ms vs frame ${cutMs.toFixed(1)}ms (drift ${driftMs.toFixed(1)}ms)`);
     }
+    assert.deepEqual(bad, [], label);
 
     const midCutSec = cutFrames[midIdx - 1] / fps;
     const lastCutSec = cutFrames[lastIdx - 1] / fps;
@@ -598,4 +601,88 @@ test('repeated clips with slight retained audio overhang stay locked to decoded 
     assert.equal(audibleAt(pcm, lastCutSec - 0.25), '', `${label}: A must not start before shot ${lastIdx + 1}`);
     assert.equal(audibleAt(pcm, lastCutSec + 0.05), 'A', `${label}: A plays on shot ${lastIdx + 1}`);
   }
+});
+
+test('deferred overflow yields to trailing standalone narration that cannot fit an earlier gap without disturbing ordered overflow', async t => {
+  const { server, canvas, project, media } = await fixture(t);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=1:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media['1'].relativePath)]);
+  await exec('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=4:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(project.rootDir, media['2'].relativePath)]);
+
+  const makeClipNodes = (xDur: number, bDur: number, yDur: number, cDur?: number, ordered = false): { doc: CanvasDocument; body: object } => {
+    const audioKeys = ordered
+      ? (cDur !== undefined ? ['B', 'X', 'Y', 'C'] : ['B', 'X', 'Y'])
+      : (cDur !== undefined ? ['X', 'B', 'Y', 'C'] : ['X', 'B', 'Y']);
+    const durs: Record<string, number> = { X: xDur, B: bDur, Y: yDur, ...(cDur !== undefined ? { C: cDur } : {}) };
+    const nodes: CanvasDocument['nodes'] = [
+      { id: 'v1', type: 'video', position: { x: 0, y: 0 }, data: { nodeType: 'video', label: 'v1', status: 'completed', outputAssets: [{ ...media['1'], durationSec: 1 }] } },
+      { id: 'v2', type: 'video', position: { x: 300, y: 0 }, data: { nodeType: 'video', label: 'v2', status: 'completed', outputAssets: [{ ...media['2'], durationSec: 4 }] } },
+      ...audioKeys.map((k, i) => ({
+        id: `a${k}`, type: 'audio' as const, position: { x: i * 160, y: 200 },
+        data: { nodeType: 'audio' as const, label: `a${k}`, status: 'completed' as const, outputAssets: [{ ...media[k], durationSec: durs[k] }] },
+      })),
+      {
+        id: 's0', type: 'script', position: { x: 0, y: 400 },
+        data: {
+          nodeType: 'script', label: 's0', status: 'completed',
+          scriptShots: [
+            { id: 's1', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 1, dialogue: 'Shot1' },
+            { id: 's2', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 4, dialogue: 'Shot2', videoNodeId: 'v2', audioNodeId: 'aB' },
+            { id: 's3', index: 3, title: '', scene: '', visualPrompt: '', durationSec: xDur, dialogue: 'Over', audioNodeId: 'aX' },
+          ],
+        },
+      },
+    ];
+    return {
+      doc: { ...canvas, nodes, edges: [] },
+      body: { clipPaths: [media['1'].relativePath, media['2'].relativePath], audioPaths: audioKeys.map(k => media[k].relativePath), generateSrt: true },
+    };
+  };
+
+  // Case 1: 1s + 4s clips, X=2s (deferred), B=1s (clip 2), Y=1.5s, C=0.5s -> B [1..2], Y [2..3.5], C [3.5..4], X [4..5].
+  for (const [k, d] of [['X', 2], ['B', 1], ['Y', 1.5], ['C', 0.5]] as const) {
+    await writeFile(path.join(project.rootDir, media[k].relativePath), tone(k, d));
+  }
+  const c1 = makeClipNodes(2, 1, 1.5, 0.5);
+  const o1 = await renderOutput(server, c1.doc, c1.body, project.rootDir);
+  assert.equal(audible(o1.pcm, 0.5), '', 'deferred 4-track: silent before shot 2');
+  assert.equal(audible(o1.pcm, 1), 'B', 'deferred 4-track: B starts at 1 s');
+  assert.equal(audible(o1.pcm, 1.8), 'B', 'deferred 4-track: B full through 1.98 s');
+  assert.equal(audible(o1.pcm, 2), 'Y', 'deferred 4-track: Y starts at 2 s');
+  assert.equal(audible(o1.pcm, 3.3), 'Y', 'deferred 4-track: Y full through 3.48 s');
+  assert.equal(audible(o1.pcm, 3.5), 'C', 'deferred 4-track: C starts at 3.5 s');
+  assert.equal(audible(o1.pcm, 3.8), 'C', 'deferred 4-track: C full through 3.98 s');
+  assert.equal(audible(o1.pcm, 4), 'X', 'deferred 4-track: X remains audible at 4 s');
+  assert.equal(audible(o1.pcm, 4.75), 'X', 'deferred 4-track: X audible through 4.93 s');
+
+  // Case 2: 2s standalone narration plays in full ahead of deferred 2s overflow.
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 2));
+  const c2 = makeClipNodes(2, 1, 2);
+  const o2 = await renderOutput(server, c2.doc, c2.body, project.rootDir);
+  assert.equal(audible(o2.pcm, 1), 'B', 'deferred 2s standalone: B at 1 s');
+  assert.equal(audible(o2.pcm, 2), 'Y', 'deferred 2s standalone: Y starts at 2 s');
+  assert.equal(audible(o2.pcm, 3.8), 'Y', 'deferred 2s standalone: Y full through 3.98 s');
+  assert.equal(audible(o2.pcm, 4), 'X', 'deferred 2s standalone: X audible at 4 s');
+  assert.equal(audible(o2.pcm, 4.75), 'X', 'deferred 2s standalone: X audible through 4.93 s');
+
+  // Case 3: all four fit in full after 1s cut when X=1s -> B [1..2], X [2..3], Y [3..4.5], C [4.5..5].
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 1));
+  await writeFile(path.join(project.rootDir, media.Y.relativePath), tone('Y', 1.5));
+  const c3 = makeClipNodes(1, 1, 1.5, 0.5);
+  const o3 = await renderOutput(server, c3.doc, c3.body, project.rootDir);
+  assert.equal(audible(o3.pcm, 1), 'B', 'fitting 4-track: B at 1 s');
+  assert.equal(audible(o3.pcm, 2), 'X', 'fitting 4-track: X stays at 2 s');
+  assert.equal(audible(o3.pcm, 3), 'Y', 'fitting 4-track: Y at 3 s');
+  assert.equal(audible(o3.pcm, 4.3), 'Y', 'fitting 4-track: Y full through 4.48 s');
+  assert.equal(audible(o3.pcm, 4.5), 'C', 'fitting 4-track: C full at 4.5..5 s');
+
+  // Case 4: already-ordered B, X, Y, C keeps X ahead of trailing standalone narration.
+  await writeFile(path.join(project.rootDir, media.X.relativePath), tone('X', 2));
+  const c4 = makeClipNodes(2, 1, 1.5, 0.5, true);
+  const o4 = await renderOutput(server, c4.doc, c4.body, project.rootDir);
+  assert.equal(audible(o4.pcm, 1), 'B', 'ordered BXYC: B at 1 s');
+  assert.equal(audible(o4.pcm, 2), 'X', 'ordered BXYC: X stays ahead of Y at 2 s');
+  assert.equal(audible(o4.pcm, 3.8), 'X', 'ordered BXYC: X full through 3.98 s');
+  assert.equal(audible(o4.pcm, 4), 'Y', 'ordered BXYC: Y follows X at 4 s');
 });
