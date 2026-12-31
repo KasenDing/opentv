@@ -1151,11 +1151,11 @@ test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits on disk-backe
     };
 
     const runMappedEdit = async (libraryDir, caseMode, errPattern) => {
+      const writer = await makeWriter(libraryDir);
       const first = join(libraryDir, caseMode + '.bin');
       const second = join(libraryDir, caseMode + '-2.bin');
       await writeFile(first, original1);
       await writeFile(second, original2);
-      const writer = await makeWriter(libraryDir);
       const py = spawn('python3', ['-u', '-c', [
         'import mmap, os, sys',
         'fd = os.open(sys.argv[1], os.O_RDWR)',
