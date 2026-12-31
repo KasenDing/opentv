@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { canonicalizeVideoMode } from './model-capabilities.ts';
 import { isLiteModelId } from './model-presets.ts';
 import {
   connectedImageAssets,
@@ -27,6 +28,7 @@ export const mediaEstimateRequestSchema = z.strictObject({
   firstFrame: z.boolean().optional(),
   lastFrame: z.boolean().optional(),
   inputVideoSeconds: z.number().int().min(0).max(MAX_ESTIMATE_INPUT_VIDEO_SECONDS).optional(),
+  mode: z.enum(['video-to-video', 'video-extend']).optional(),
 });
 
 export type MediaEstimateRequest = z.infer<typeof mediaEstimateRequestSchema>;
@@ -205,11 +207,16 @@ export function buildMediaEstimateRequest(
     inputVideoSeconds = rounded;
   }
 
+  const explicitMode = canonicalizeVideoMode(mode);
+  const requestMode = explicitMode === 'video-to-video' || explicitMode === 'video-extend'
+    ? explicitMode
+    : undefined;
   return {
     ...base,
     ...(inputImages > 0 ? { inputImages } : {}),
     ...(hasFirstFrame ? { firstFrame: true } : {}),
     ...(hasLastFrame ? { lastFrame: true } : {}),
     ...(inputVideoSeconds !== undefined ? { inputVideoSeconds } : {}),
+    ...(usesVideoInput && requestMode ? { mode: requestMode } : {}),
   };
 }
