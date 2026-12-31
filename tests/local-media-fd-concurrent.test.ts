@@ -1023,7 +1023,7 @@ test('saveLocalMedia preserves concurrent same-size edits to already-scanned chu
   }
 });
 
-test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits during the final tail scan', {
+test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits on disk-backed storage and tmpfs', {
   skip: process.platform !== 'linux',
 }, async t => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media mmap-tail-dirty-')));
@@ -1037,7 +1037,8 @@ test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits during the fi
     import { spawn, spawnSync } from 'node:child_process';
     import fsSync from 'node:fs';
     import fs from 'node:fs/promises';
-    import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+    import { access, constants, mkdir, mkdtemp, readdir, readFile, realpath, rm, statfs, writeFile } from 'node:fs/promises';
+    import { homedir, tmpdir } from 'node:os';
     import { syncBuiltinESMExports } from 'node:module';
     import net from 'node:net';
     import { join } from 'node:path';
@@ -1050,142 +1051,225 @@ test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits during the fi
       process.exit(0);
     }
 
-    const root = process.argv[1];
-    const libraryDir = join(root, 'projects');
-    const locksDir = join(root, 'locks');
-    const configPath = join(root, 'projects-location.json');
-    await mkdir(libraryDir, { recursive: true });
-    const identity = identifyLibrary(libraryDir);
-    await writeFile(configPath, JSON.stringify({
-      schemaVersion: 1,
-      revision: 1,
-      active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
-      knownRoots: [],
-    }));
-    const location = {
-      ok: true,
-      dir: libraryDir,
-      source: 'config',
-      configPath,
-      revision: 1,
-      activeId: identity.id,
-      volumeId: identity.volumeId,
-      knownRoots: [],
-      overriddenByEnv: false,
-    };
-
-    const first = join(libraryDir, 'mapped-tail.bin');
-    const second = join(libraryDir, 'mapped-tail-2.bin');
+    const TMPFS_MAGIC = 0x01021994;
+    const RAMFS_MAGIC = 0x858458f6;
     const size = 64 * 1024 * 1024;
     const len = 128 * 1024;
     const editOffset = len + 17;
+    const minFree = 256 * 1024 * 1024;
+
+    const findFsDir = async (candidates, wantTmpfs) => {
+      for (const candidate of candidates) {
+        try {
+          await access(candidate, constants.W_OK | constants.X_OK);
+          const info = await statfs(candidate);
+          const isMem = info.type === TMPFS_MAGIC || info.type === RAMFS_MAGIC;
+          if (wantTmpfs ? info.type === TMPFS_MAGIC : !isMem) {
+            if (info.bavail * info.bsize >= minFree) {
+              return await realpath(await mkdtemp(join(candidate, wantTmpfs ? 'opentv-mmap-tmpfs-' : 'opentv-mmap-disk-')));
+            }
+          }
+        } catch {}
+      }
+      return null;
+    };
+
+    const baseRoot = process.argv[1];
+    const locksDir = join(baseRoot, 'locks');
+    const configPath = join(baseRoot, 'projects-location.json');
     const original1 = Buffer.alloc(size, 0x41);
     const original2 = Buffer.alloc(16, 0x42);
     const replacement1 = Buffer.alloc(len, 0x51);
     const replacement2 = Buffer.alloc(16, 0x52);
-    await writeFile(first, original1);
-    await writeFile(second, original2);
 
-    const py = spawn('python3', ['-u', '-c', [
-      'import mmap, os, sys',
-      'fd = os.open(sys.argv[1], os.O_RDWR)',
-      'buf = mmap.mmap(fd, int(sys.argv[2]), mmap.MAP_SHARED)',
-      'off = int(sys.argv[3])',
-      'buf[off] = 0x7a',
-      'print("ready", flush=True)',
-      'sys.stdin.readline()',
-      'buf[off] = 0xfe',
-      'print("edited", flush=True)',
-      'buf.close()',
-      'os.close(fd)',
-    ].join('; '), first, String(size), String(editOffset)], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const diskRoot = await findFsDir([tmpdir(), process.cwd(), homedir()], false);
+    const tmpfsRoot = await findFsDir([tmpdir(), '/dev/shm'], true);
+    assert.ok(diskRoot || tmpfsRoot, 'expected at least one writable disk-backed or tmpfs directory');
 
-    const waitLine = (expected) => new Promise((resolve, reject) => {
-      let text = '';
-      const onData = (chunk) => {
-        text += chunk.toString('utf8');
-        if (text.includes(expected)) {
-          py.stdout.off('data', onData);
-          resolve();
+    ${FD_BUDGET_HELPERS}
+    let mode = 'clean';
+    let writesDone = false;
+    let edited = false;
+    let activeFirst = '';
+    let triggerEdit = null;
+
+    const fd = installFdBudget(5, configPath, {
+      async beforeOpen(target) {
+        if (mode === 'tmpfs' && !edited && target === activeFirst) {
+          edited = true;
+          await triggerEdit();
         }
-      };
-      py.stdout.on('data', onData);
-      py.once('exit', code => reject(new Error('python3 exited early: ' + code)));
+      },
+      afterOpen(target, handle) {
+        if (target === activeFirst) {
+          const realWrite = handle.write.bind(handle);
+          handle.write = async (buffer, offset, length, position) => {
+            const res = await realWrite(buffer, offset, length, position);
+            if (position + res.bytesWritten === len && Buffer.isBuffer(buffer) && buffer.buffer === replacement1.buffer) {
+              writesDone = true;
+            }
+            return res;
+          };
+        } else if (typeof target === 'string' && target.endsWith('0.old')) {
+          const realRead = handle.read.bind(handle);
+          handle.read = async (buffer, offset, length, position) => {
+            if (mode === 'disk-edit' && writesDone && !edited && position >= len + 1024 * 1024) {
+              edited = true;
+              // Wait past coarse filesystem timestamp ticks on Linux < 6.13.
+              await delay(20);
+              await triggerEdit();
+            }
+            return realRead(buffer, offset, length, position);
+          };
+        }
+      },
     });
 
-    try {
-      await waitLine('ready');
-      await delay(50);
-
-      let writesDone = false;
-      let edited = false;
-      ${FD_BUDGET_HELPERS}
-      const fd = installFdBudget(5, configPath, {
-        afterOpen(target, handle) {
-          if (target === first) {
-            const realWrite = handle.write.bind(handle);
-            handle.write = async (buffer, offset, length, position) => {
-              const res = await realWrite(buffer, offset, length, position);
-              if (position + res.bytesWritten === len && Buffer.isBuffer(buffer) && buffer.buffer === replacement1.buffer) {
-                writesDone = true;
-              }
-              return res;
-            };
-          } else if (typeof target === 'string' && target.endsWith('0.old')) {
-            const realRead = handle.read.bind(handle);
-            handle.read = async (buffer, offset, length, position) => {
-              if (writesDone && !edited && position >= len + 1024 * 1024) {
-                edited = true;
-                // Wait past coarse filesystem timestamp ticks on Linux < 6.13.
-                await delay(20);
-                py.stdin.write('go\\n');
-                await waitLine('edited');
-              }
-              return realRead(buffer, offset, length, position);
-            };
-          }
-        },
-      });
-
-      const writer = new LibraryWriter(location, undefined, {
+    const makeWriter = async (libraryDir) => {
+      await mkdir(libraryDir, { recursive: true });
+      const identity = identifyLibrary(libraryDir);
+      await writeFile(configPath, JSON.stringify({
+        schemaVersion: 1,
+        revision: 1,
+        active: { path: libraryDir, id: identity.id, volumeId: identity.volumeId },
+        knownRoots: [],
+      }));
+      return new LibraryWriter({
+        ok: true,
+        dir: libraryDir,
+        source: 'config',
+        configPath,
+        revision: 1,
+        activeId: identity.id,
+        volumeId: identity.volumeId,
+        knownRoots: [],
+        overriddenByEnv: false,
+      }, undefined, {
         OPENTV_TEST_MODE: '1',
         OPENTV_LIBRARY_LOCKS_DIR: locksDir,
       });
-      await writer.run(async () => {
-        fd.setTrack(true);
-        try {
-          await assert.rejects(
-            saveLocalMedia({
+    };
+
+    const runMappedEdit = async (libraryDir, caseMode, errPattern) => {
+      const first = join(libraryDir, caseMode + '.bin');
+      const second = join(libraryDir, caseMode + '-2.bin');
+      await writeFile(first, original1);
+      await writeFile(second, original2);
+      const writer = await makeWriter(libraryDir);
+      const py = spawn('python3', ['-u', '-c', [
+        'import mmap, os, sys',
+        'fd = os.open(sys.argv[1], os.O_RDWR)',
+        'buf = mmap.mmap(fd, int(sys.argv[2]), mmap.MAP_SHARED)',
+        'off = int(sys.argv[3])',
+        'buf[off] = 0x7a',
+        'print("ready", flush=True)',
+        'sys.stdin.readline()',
+        'buf[off] = 0xfe',
+        'print("edited", flush=True)',
+        'buf.close()',
+        'os.close(fd)',
+      ].join('; '), first, String(size), String(editOffset)], { stdio: ['pipe', 'pipe', 'inherit'] });
+      const waitLine = (expected) => new Promise((resolve, reject) => {
+        let text = '';
+        const onData = (chunk) => {
+          text += chunk.toString('utf8');
+          if (text.includes(expected)) {
+            py.stdout.off('data', onData);
+            resolve();
+          }
+        };
+        py.stdout.on('data', onData);
+        py.once('exit', code => reject(new Error('python3 exited early: ' + code)));
+      });
+      try {
+        await waitLine('ready');
+        await delay(50);
+        mode = caseMode;
+        writesDone = false;
+        edited = false;
+        activeFirst = first;
+        triggerEdit = async () => {
+          py.stdin.write('go\\n');
+          await waitLine('edited');
+        };
+        await writer.run(async () => {
+          fd.setTrack(true);
+          try {
+            await assert.rejects(
+              saveLocalMedia({
+                model: 'mock',
+                outputs: [
+                  { mimeType: 'image/png', buffer: replacement1 },
+                  { mimeType: 'image/png', buffer: replacement2 },
+                ],
+              }, first),
+              error => {
+                assert.match(error?.cause?.message ?? error?.message ?? '', errPattern, caseMode);
+                assert.doesNotMatch(error?.message ?? '', /rollback failed/i, caseMode);
+                return true;
+              },
+            );
+          } finally {
+            fd.setTrack(false);
+          }
+        });
+        assert.equal(edited, true, caseMode);
+        if (caseMode === 'disk-edit') assert.equal(writesDone, true, caseMode);
+        assert.equal(fd.openFds, 0, caseMode);
+        const expected1 = Buffer.from(original1);
+        expected1[editOffset] = 0xfe;
+        const actual1 = await readFile(first);
+        assert.equal(actual1.length, size, caseMode);
+        assert.equal(actual1[editOffset], 0xfe, caseMode);
+        assert.ok(actual1.equals(expected1), caseMode + ' destination did not match original plus MAP_SHARED tail edit');
+        assert.deepEqual(await readFile(second), original2, caseMode);
+        assert.deepEqual((await readdir(libraryDir)).filter(n => n.startsWith('.opentv-media-')), [], caseMode);
+      } finally {
+        py.kill();
+      }
+    };
+
+    try {
+      if (diskRoot) {
+        const diskLib = join(diskRoot, 'projects');
+        const first = join(diskLib, 'clean.bin');
+        const second = join(diskLib, 'clean-2.bin');
+        const writer = await makeWriter(diskLib);
+        await writeFile(first, original1);
+        await writeFile(second, original2);
+        mode = 'clean';
+        writesDone = false;
+        edited = false;
+        activeFirst = first;
+        triggerEdit = null;
+        await writer.run(async () => {
+          fd.setTrack(true);
+          try {
+            await saveLocalMedia({
               model: 'mock',
               outputs: [
                 { mimeType: 'image/png', buffer: replacement1 },
                 { mimeType: 'image/png', buffer: replacement2 },
               ],
-            }, first),
-            error => {
-              assert.match(error?.cause?.message ?? error?.message ?? '', /edited during the save|destination changed/i);
-              assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
-              return true;
-            },
-          );
-        } finally {
-          fd.setTrack(false);
-        }
-      });
-      assert.equal(writesDone, true);
-      assert.equal(edited, true);
-      assert.equal(fd.openFds, 0);
-      const expected1 = Buffer.from(original1);
-      expected1[editOffset] = 0xfe;
-      const actual1 = await readFile(first);
-      assert.equal(actual1.length, size);
-      assert.equal(actual1[editOffset], 0xfe);
-      assert.ok(actual1.equals(expected1), 'first destination did not match original plus MAP_SHARED tail edit');
-      assert.deepEqual(await readFile(second), original2);
-      assert.deepEqual((await readdir(libraryDir)).filter(n => n.startsWith('.opentv-media-')), []);
+            }, first);
+          } finally {
+            fd.setTrack(false);
+          }
+        });
+        assert.equal(fd.openFds, 0);
+        assert.ok((await readFile(first)).equals(replacement1));
+        assert.deepEqual(await readFile(second), replacement2);
+        assert.deepEqual((await readdir(diskLib)).filter(n => n.startsWith('.opentv-media-')), []);
+
+        await runMappedEdit(diskLib, 'disk-edit', /edited during the save|destination changed/i);
+      }
+      if (tmpfsRoot) {
+        await runMappedEdit(join(tmpfsRoot, 'projects'), 'tmpfs', /cannot safely shorten/i);
+      }
       assert.ok((await readdir(locksDir)).length > 0);
     } finally {
-      py.kill();
+      if (diskRoot) await rm(diskRoot, { recursive: true, force: true });
+      if (tmpfsRoot) await rm(tmpfsRoot, { recursive: true, force: true });
     }
   `;
   await run(process.execPath, [
@@ -1195,7 +1279,7 @@ test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits during the fi
     childScript,
     dir,
   ], {
-    timeout: 30_000,
+    timeout: 60_000,
     env: {
       ...rawProcessEnv(),
       HOME: isolatedHome,
@@ -1208,4 +1292,86 @@ test('saveLocalMedia preserves already-dirty MAP_SHARED tail edits during the fi
   if (homeEntries.length !== 0) {
     throw new Error(`Expected isolated home to stay empty, found: ${homeEntries.join(', ')}`);
   }
+});
+
+test('saveLocalMedia refuses shorter in-place saves on Linux tmpfs and ramfs without writing', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media statfs-guard-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs/promises';
+    import { readdir, readFile, writeFile } from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    import { mock } from 'node:test';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+
+    const root = process.argv[1];
+    const first = join(root, 'clip.bin');
+    const second = join(root, 'clip-2.bin');
+    const original1 = Buffer.alloc(192 * 1024, 0x41);
+    const original2 = Buffer.alloc(16, 0x42);
+    const shorter1 = Buffer.alloc(64 * 1024, 0x51);
+    const replacement2 = Buffer.alloc(16, 0x52);
+    const realPlatform = process.platform;
+    let fakeType = 0x01021994;
+    let statfsCalls = 0;
+
+    const realOpen = fs.open;
+    mock.method(fs, 'open', async function(target, flags, ...rest) {
+      if (target === first && flags === 'r+') {
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      }
+      return realOpen.call(this, target, flags, ...rest);
+    });
+    mock.method(fs, 'statfs', async () => {
+      statfsCalls += 1;
+      return { type: fakeType, bsize: 4096, blocks: 1000, bfree: 1000, bavail: 1000, files: 0, ffree: 0 };
+    });
+    syncBuiltinESMExports();
+
+    for (const [label, fsType, shouldReject] of [
+      ['tmpfs', 0x01021994, true],
+      ['ramfs', 0x858458f6, true],
+      ['ext4', 0xef53, false],
+    ]) {
+      fakeType = fsType;
+      statfsCalls = 0;
+      await writeFile(first, original1);
+      await writeFile(second, original2);
+      try {
+        const op = saveLocalMedia({
+          model: 'mock',
+          outputs: [
+            { mimeType: 'image/png', buffer: shorter1 },
+            { mimeType: 'image/png', buffer: replacement2 },
+          ],
+        }, first);
+        if (shouldReject) {
+          await assert.rejects(op, error => {
+            assert.match(error?.cause?.message ?? error?.message ?? '', /cannot safely shorten/i, label);
+            assert.doesNotMatch(error?.message ?? '', /rollback failed/i, label);
+            return true;
+          });
+          assert.ok((await readFile(first)).equals(original1), label);
+          assert.deepEqual(await readFile(second), original2, label);
+        } else {
+          await op;
+          assert.ok((await readFile(first)).equals(shorter1), label);
+          assert.deepEqual(await readFile(second), replacement2, label);
+        }
+        assert.equal(statfsCalls, 1, label);
+        assert.deepEqual((await readdir(root)).filter(n => n.startsWith('.opentv-media-')), [], label);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
+      }
+    }
+  `;
+  await run(process.execPath, [
+    '--experimental-strip-types',
+    '--input-type=module',
+    '-e',
+    childScript,
+    dir,
+  ], { timeout: 15_000 });
 });

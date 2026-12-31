@@ -1,5 +1,5 @@
 import { constants, type BigIntStats, type Stats } from 'node:fs';
-import { access, chmod, readlink, type FileHandle } from 'node:fs/promises';
+import { access, chmod, readlink, statfs, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -408,6 +408,13 @@ async function updateExisting(
       let bakBuf: Buffer | undefined;
       const writeChk = (data: Buffer, pos: number, expAt: (off: number) => number, progress: (n: number) => void) =>
         writeBytes(fd, data, pos, progress, off => assertSize(fd, big, expAt(off)));
+      if (len < prevSize && process.platform === 'linux') {
+        // tmpfs/ramfs fsync is a no-op, so dirty MAP_SHARED edits stay invisible to stat.
+        const { type } = await statfs(file.target);
+        if (type === 0x01021994 || type === 0x858458f6) {
+          throw new Error('Cannot safely shorten a file on this filesystem without risking loss of concurrent edits.');
+        }
+      }
       if (bak) {
         await assertSize(bak, true, prevSize, BACKUP_SIZE);
         const cap = Math.min(Math.max(prevSize, len, 1), ROLLBACK_CHUNK_BYTES);
