@@ -135,6 +135,9 @@ test('error responses are never taken for audio or video', () => {
     Buffer.from(('G503 Gateway\0Timeout \u2026'.padEnd(185) + '\n').repeat(3)).subarray(0, 400),
     Buffer.from('G\u7f51\0\u5173\u9519\u8bef'.padEnd(94).repeat(3), 'utf16le').subarray(0, 400),
     Buffer.from('  G\u7f51\0\u5173\u9519\u8bef'.padEnd(96).repeat(3), 'utf16le').subarray(0, 408),
+    // Four 0xff bytes at the end of a TS/M2TS packet whose adaptation field is not all stuffing.
+    Buffer.from(('G503 bad data'.padEnd(184) + '\xff\xff\xff\xff').repeat(3).slice(0, 400), 'latin1'),
+    Buffer.from(('[E] G503 bad data'.padEnd(188) + '\xff\xff\xff\xff').repeat(3).slice(0, 408), 'latin1'),
   ];
   for (const page of [...localErrorPages, ...extraAligned, Buffer.alloc(0), Buffer.from('G'.repeat(150)), Buffer.from('Gateway error'),
     Buffer.from('G503 Gateway Timeout'.padEnd(188).repeat(2).slice(0, -1) + '\0'),
@@ -148,7 +151,8 @@ test('TS and M2TS packets with stuffing, PAT/PMT headers, or undefined Windows-1
   const repeatPacket = (packet: Buffer, size: 188 | 192) => Buffer.concat(Array.from({ length: 4 }, (_, index) => {
     if (size === 188) return packet;
     const prefix = Buffer.alloc(4);
-    prefix.writeUInt32BE(index * size);
+    // Keep timestamp bytes text-safe (0x00, 0x20, 0x40, 0x60) so M2TS checks depend on packet bytes.
+    prefix.writeUInt32BE(index * 0x20);
     return Buffer.concat([prefix, packet]);
   }));
   const makePacket = (head: number[], fill: number) => {
@@ -160,8 +164,13 @@ test('TS and M2TS packets with stuffing, PAT/PMT headers, or undefined Windows-1
   const pmt = makePacket([0x47, 0x50, 0x00, 0x10, 0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00], 0xff);
   // Valid adaptation-only packet on PID 0x0100 with zero flags and 0xff stuffing (no C0 controls other than \0).
   const adaptationOnly = makePacket([0x47, 0x41, 0x00, 0x20, 0xb7, 0x00], 0xff);
+  // Valid adaptation + payload packets where all adaptation bytes after flags are 0xff stuffing.
+  const adaptationPayload = makePacket([0x47, 0x41, 0x00, 0x30, 0xb6, 0x00], 0xff);
+  adaptationPayload[187] = 0x41;
+  const partialStuffing = makePacket([0x47, 0x41, 0x00, 0x30, 0x32, 0x40], 0x41);
+  partialStuffing.fill(0xff, 6, 55);
   const undefinedC1 = makePacket([0x47, 0x41, 0x00, 0x30, 0x00], 0x90);
-  for (const packet of [pat, pmt, adaptationOnly, undefinedC1]) {
+  for (const packet of [pat, pmt, adaptationOnly, adaptationPayload, partialStuffing, undefinedC1]) {
     for (const size of [188, 192] as const) {
       assert.equal(isMediaContent(repeatPacket(packet, size)), true);
     }

@@ -41,10 +41,29 @@ function isTextSample(sample: Buffer, encoding: 'utf-8' | 'utf-16le') {
     if (!(error instanceof TypeError)) throw error;
     if (encoding !== 'utf-8') return false;
     // A Windows-1252 or Latin-1 diagnostic can contain smart punctuation, accents,
-    // embedded NULs, and single-byte terminal controls. Runs of 0xff are MPEG-TS stuffing.
-    const latin = sample.toString('latin1');
-    return !/\xff{4}/.test(latin) && windows1252Text.test(latin.replace(terminalStyle, ''));
+    // embedded NULs, and single-byte terminal controls.
+    return windows1252Text.test(sample.toString('latin1').replace(terminalStyle, ''));
   }
+}
+
+// ISO/IEC 13818-1 fills the remainder of an adaptation field with 0xff stuffing.
+function hasAdaptationStuffing(sample: Buffer, size: 188 | 192) {
+  const prefix = size - 188;
+  for (let start = prefix; start + 188 <= sample.length; start += size) {
+    const control = sample[start + 3] & 0x30;
+    const length = sample[start + 4];
+    if ((control !== 0x20 && control !== 0x30) || length < 5 || (sample[start + 5] & 0x1f) !== 0) continue;
+    const end = start + 5 + length;
+    let stuffed = true;
+    for (let index = start + 6; index < end; index++) {
+      if (sample[index] !== 0xff) {
+        stuffed = false;
+        break;
+      }
+    }
+    if (stuffed) return true;
+  }
+  return false;
 }
 
 function isTransportStream(buffer: Buffer, size: 188 | 192) {
@@ -68,6 +87,7 @@ function isTransportStream(buffer: Buffer, size: 188 | 192) {
   }
   // Repeated error text can put ASCII 'G' (or UTF-16LE 'G\0') at every sync position.
   const sample = buffer.subarray(0, packets * size);
+  if (hasAdaptationStuffing(sample, size)) return true;
   return !(utf16 && isTextSample(sample, 'utf-16le')) && !isTextSample(sample, 'utf-8');
 }
 
