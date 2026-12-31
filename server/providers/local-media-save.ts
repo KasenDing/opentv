@@ -437,6 +437,8 @@ async function updateExisting(
       }
       if (len < prevSize) {
         const fail = (msg = EDITED) => { if (written > 0) mismatch = true; throw new Error(msg); };
+        // Flush dirty pages so subsequent MAP_SHARED tail writes fault and update timestamps.
+        if (bak && dstBuf && bakBuf) await fd.sync();
         const tail = await statOf(fd, big);
         if (Number(tail.size) !== Math.max(prevSize, written)) fail();
         if (bak && dstBuf && bakBuf && (!await sliceMatches(fd, bak, len, prevSize, dstBuf, bakBuf) || !sameFileState(await statOf(fd, big), tail))) fail();
