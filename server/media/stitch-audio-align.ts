@@ -146,8 +146,11 @@ export function planSequentialAudioTimings(
     const moved = [...tail, ...ov], ord = tr.map((_, i) => i);
     after.forEach((sl, k) => { ord[sl] = moved[k]; });
     for (const cp of [false, true]) {
-      const p = run(cp, ord), sc = score(p);
-      if (better(sc, bs)) { best = p; bs = sc; }
+      for (const pt of [false, true]) {
+        const p = run(cp, ord, pt), sc = score(p);
+        if (better(sc, bs)) { best = p; bs = sc; }
+        if (bs.fit) return best;
+      }
     }
   }
   return best;

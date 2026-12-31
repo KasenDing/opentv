@@ -416,6 +416,29 @@ describe('planSequentialAudioTimings', () => {
         `${order} X=1 Z=3`,
       );
     }
+
+    // 1s + 2s + 2s clips with short deferred overflow and trailing standalone narration: pack the reordered
+    // sequence consecutively so the final 0.5 s recording plays in full while keeping bound dialogue on shot 2.
+    assert.deepEqual(schedule([1, 2, 2], [
+      { id: 'X', dur: 0.8, overflowOrder: 0 },
+      { id: 'B', dur: 1, clipIndex: 1 },
+      { id: 'Y', dur: 2 },
+      { id: 'C', dur: 0.5 },
+    ]), [['B', 1], ['X', 4.5], ['Y', 2], ['C', 4]]);
+
+    assert.deepEqual(schedule([1, 2, 2], [
+      { id: 'X', dur: 0.8, overflowOrder: 0 },
+      { id: 'B', dur: 1.5, clipIndex: 1 },
+      { id: 'Y', dur: 1.5 },
+      { id: 'C', dur: 0.5 },
+    ]), [['B', 1], ['X', 4.5], ['Y', 2.5], ['C', 4]]);
+
+    assert.deepEqual(schedule([1, 2, 2], [
+      { id: 'X', dur: 1.5, overflowOrder: 0 },
+      { id: 'B', dur: 0.8, clipIndex: 1 },
+      { id: 'Y', dur: 1.5 },
+      { id: 'C', dur: 0.5 },
+    ]), [['B', 1], ['X', 3.8], ['Y', 1.8], ['C', 3.3]]);
   });
 });
 

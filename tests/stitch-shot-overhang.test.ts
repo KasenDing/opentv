@@ -919,4 +919,51 @@ describe('overflow and trailing narration scheduling', () => {
       }
     }
   });
+
+  test('reordered three-clip overflow packs trailing narration consecutively so final 0.5 s plays in full', async () => {
+    const keys = ['X', 'B', 'Y', 'C'] as const;
+    const durs = { X: 0.8, B: 1, Y: 2, C: 0.5 } as const;
+    const refs = new Map(await Promise.all(keys.map(async k => [k, await getTone(k, durs[k])] as const)));
+    for (const mode of ['storyboard', 'canvas'] as const) {
+      const doc: CanvasDocument = {
+        ...canvas,
+        edges: [],
+        nodes: [
+          ...([1, 2, 2] as const).map((d, i) => ({
+            id: `v${i + 1}`, type: 'video' as const, position: { x: i * 200, y: 0 },
+            data: { nodeType: 'video' as const, label: `v${i + 1}`, status: 'completed' as const, outputAssets: [clips[d]] },
+          })),
+          ...keys.map((k, i) => ({
+            id: `a${k}`, type: 'audio' as const, position: { x: i * 160, y: 200 },
+            data: { nodeType: 'audio' as const, label: `a${k}`, status: 'completed' as const, outputAssets: [refs.get(k)!] },
+          })),
+          {
+            id: 's0', type: 'script', position: { x: 0, y: 400 },
+            data: {
+              nodeType: 'script', label: 's0', status: 'completed',
+              scriptShots: [
+                { id: 's1', index: 1, title: '', scene: '', visualPrompt: '', durationSec: 1, dialogue: 'Shot1' },
+                { id: 's2', index: 2, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'Shot2', videoNodeId: 'v2', audioNodeId: 'aB' },
+                { id: 's3', index: 3, title: '', scene: '', visualPrompt: '', durationSec: 2, dialogue: 'Shot3', videoNodeId: 'v3' },
+                { id: 's4', index: 4, title: '', scene: '', visualPrompt: '', durationSec: 0.8, dialogue: 'Over', audioNodeId: 'aX' },
+              ],
+            },
+          },
+        ],
+      };
+      const body = mode === 'storyboard'
+        ? { clipPaths: [clips[1].relativePath, clips[2].relativePath, clips[2].relativePath], audioPaths: keys.map(k => refs.get(k)!.relativePath), generateSrt: true }
+        : { generateSrt: true };
+      const pcm = await renderAudio(doc, body);
+      assert.equal(audible(pcm, 0.5), '', `${mode}: silent before shot 2`);
+      assert.equal(audible(pcm, 1), 'B', `${mode}: B aligned to shot 2 at 1 s`);
+      assert.equal(audible(pcm, 1.8), 'B', `${mode}: B full through 1.98 s`);
+      assert.equal(audible(pcm, 2), 'Y', `${mode}: Y packs at 2 s`);
+      assert.equal(audible(pcm, 3.8), 'Y', `${mode}: Y full through 3.98 s`);
+      assert.equal(audible(pcm, 4), 'C', `${mode}: C starts at 4 s`);
+      assert.equal(audible(pcm, 4.3), 'C', `${mode}: C full 0.5 s through 4.48 s`);
+      assert.equal(audible(pcm, 4.5), 'X', `${mode}: X follows C at 4.5 s`);
+      assert.equal(audible(pcm, 4.75), 'X', `${mode}: X audible through 4.93 s`);
+    }
+  });
 });
