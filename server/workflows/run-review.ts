@@ -2,7 +2,7 @@ import { composePrompt, imageRequestPrompt } from './run-prompt.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { priorState } from '../remake/production-review.ts';
 import { getAllSelectedPresetIds } from '../../shared/node-presets.ts';
-import { createExecutionDigestIndex, sameMediaSelection, tagServerPropagatedStale, transientExecutionKeys, upstreamAncestors } from './node-status.ts';
+import { createExecutionDigestIndex, sameMediaSelection, tagServerPropagatedStale, transientExecutionKeys } from './node-status.ts';
 export { tagServerPropagatedStale };
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
@@ -411,24 +411,31 @@ export async function retainOutdatedWarnings(
   }
   if (remaining.length && retainedIds.size) {
     const deps = withReferenceDependencies(canvas, project.entities);
-    let propagated = true;
-    while (propagated && remaining.length) {
-      propagated = false;
-      for (let i = remaining.length - 1; i >= 0; i--) {
-        const { index, node, prev } = remaining[i];
-        let staleAncestor = false;
-        for (const ancId of upstreamAncestors(deps, node.id)) {
-          if (retainedIds.has(ancId)) {
-            staleAncestor = true;
-            break;
-          }
+    const outgoingBySource = new Map<string, string[]>();
+    for (const edge of deps.edges) {
+      let targets = outgoingBySource.get(edge.source);
+      if (!targets) {
+        targets = [];
+        outgoingBySource.set(edge.source, targets);
+      }
+      targets.push(edge.target);
+    }
+    const remainingById = new Map(remaining.map(candidate => [candidate.node.id, candidate]));
+    const visited = new Set<string>(retainedIds);
+    const queue = [...retainedIds];
+    for (let i = 0; i < queue.length; i++) {
+      const targets = outgoingBySource.get(queue[i]);
+      if (!targets) continue;
+      for (const targetId of targets) {
+        if (visited.has(targetId)) continue;
+        visited.add(targetId);
+        const candidate = remainingById.get(targetId);
+        if (candidate) {
+          nodes[candidate.index] = retainNode(candidate.node, candidate.prev);
+          retainedIds.add(targetId);
+          changed = true;
         }
-        if (!staleAncestor) continue;
-        nodes[index] = retainNode(node, prev);
-        retainedIds.add(node.id);
-        remaining.splice(i, 1);
-        changed = true;
-        propagated = true;
+        queue.push(targetId);
       }
     }
   }
