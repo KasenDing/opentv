@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import type { CanvasDocument, CanvasNode, CanvasNodeData, NodeStatus, ProjectMetadata, WorkflowJob } from '../../shared/types.ts';
 
 export const transientExecutionKeys = new Set([
@@ -54,10 +53,9 @@ export function upstreamAncestors(canvas: CanvasDocument, nodeId: string): Set<s
 export function executionInputDigest(
   canvas: CanvasDocument,
   nodeId: string,
-  entities: ProjectMetadata['entities'],
+  _entities?: ProjectMetadata['entities'],
 ): string | undefined {
-  const deps = withReferenceDependencies(canvas, entities);
-  const ancestors = [...upstreamAncestors(deps, nodeId)].sort();
+  const ancestors = [...upstreamAncestors(canvas, nodeId)].sort();
   const targets = new Set<string>([nodeId, ...ancestors]);
   const byId = new Map(canvas.nodes.map(node => [node.id, node]));
   const self = byId.get(nodeId);
@@ -68,12 +66,11 @@ export function executionInputDigest(
     if (!anc) return undefined;
     ancestorEntries.push([id, canonicalize(pickKeys(anc.data, ancestorInputKeys))]);
   }
-  const incomingEdges = deps.edges
+  const incomingEdges = canvas.edges
     .filter(edge => targets.has(edge.target))
     .map(edge => JSON.stringify(canonicalize(edge)))
     .sort();
   return createHash('sha256').update(JSON.stringify([
-    canonicalize(canvas.consistencyLock ?? null),
     incomingEdges,
     canonicalize(pickKeys(self.data, selfInputKeys)),
     ancestorEntries,

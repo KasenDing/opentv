@@ -1279,5 +1279,65 @@ for (const kind of ['image', 'video'] as const) {
   });
 }
 
+for (const kind of ['image', 'video'] as const) for (const retry of [false, true]) {
+  test(`${kind} legacy Undo after unlocking style during prompt edit${retry ? ' (conflict retry)' : ''} submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
+    const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
+    const sendPut = (rev: string | undefined, body: object) => f.app.request(url, {
+      method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, ...body }),
+    });
+
+    await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
+    assert.equal((await f.submit()).status, 200);
+    assert.equal(f.keys().length, 1);
+    const clean = await read();
+    const originalTake = clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0];
+    assert.match(originalTake.prompt, /watercolor wash/);
+
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
+    assert.equal((await sendPut(clean.revision, { nodes: editedNodes, edges: clean.edges, consistencyLock: locked })).status, 200);
+    const edited = await read();
+    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
+
+    // Unlock the style before reverting the prompt.
+    assert.equal((await sendPut(edited.revision, { consistencyLock: unlocked })).status, 200);
+    const unlockedDoc = await read();
+    const revertedNodes = structuredClone(unlockedDoc.nodes);
+    revertedNodes[0].data.prompt = clean.nodes[0].data.prompt;
+    assert.equal((await sendPut(unlockedDoc.revision, { nodes: revertedNodes, edges: unlockedDoc.edges, consistencyLock: unlocked })).status, 200);
+    const latest = await read();
+    assert.equal(latest.nodes[0].data.stale, true);
+
+    const undoBody = { nodes: structuredClone(clean.nodes), edges: clean.edges, consistencyLock: unlocked };
+    if (retry) assert.equal((await sendPut(clean.revision, undoBody)).status, 409);
+    assert.equal((await sendPut(latest.revision, undoBody)).status, 200);
+    const afterUndo = await read();
+    assert.equal(afterUndo.nodes[0].data.stale, false);
+    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+
+    const { useAppStore } = await loadCanvasStore(t);
+    useAppStore.setState({
+      activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: afterUndo },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const res = await f.app.request(`${url}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify(scope) });
+        assert.equal(res.status, 200, await res.text());
+      },
+    });
+    await useAppStore.getState().runStaleNodes();
+    const finalNode = (await read()).nodes[0].data;
+    assert.equal(f.keys().length, 1);
+    assert.equal(finalNode.stale, false);
+    assert.equal(finalNode.activeTakeIndex, 0);
+    assert.equal(finalNode.takeHistory?.length, 1);
+    assert.deepEqual(finalNode.outputAssets, originalTake.outputAssets);
+  });
+}
+
 
 
