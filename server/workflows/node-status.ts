@@ -1,9 +1,113 @@
-import type { CanvasNode, CanvasNodeData, NodeStatus, WorkflowJob } from '../../shared/types.ts';
+import { createHash } from 'node:crypto';
+import { withReferenceDependencies } from '../../shared/canvas-inputs.ts';
+import type { CanvasDocument, CanvasNode, CanvasNodeData, NodeStatus, ProjectMetadata, WorkflowJob } from '../../shared/types.ts';
 
 export const transientExecutionKeys = new Set([
   'status', 'lastJobId', 'videoOrderCheck', 'lastDurationMs', 'errorMessage', 'errorCode', 'rejectedImage', 'batchWarning',
-  'stale', 'staleReason', 'staleSince',
+  'stale', 'staleReason', 'staleSince', 'staleCleanDigest',
 ]);
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (!value || typeof value !== 'object') return value;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    const entry = (value as Record<string, unknown>)[key];
+    if (entry !== undefined) sorted[key] = canonicalize(entry);
+  }
+  return sorted;
+}
+
+function stripKeys(data: CanvasNodeData, extraKeys: readonly string[] = []): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...data };
+  for (const key of transientExecutionKeys) delete copy[key];
+  delete copy.lastCostUsd;
+  for (const key of extraKeys) delete copy[key];
+  return copy;
+}
+
+const selfExcludedKeys = ['takeHistory', 'activeTakeIndex', 'outputAssets', 'outputText'] as const;
+
+export function upstreamAncestors(canvas: CanvasDocument, nodeId: string): Set<string> {
+  const visited = new Set<string>([nodeId]);
+  const queue = [nodeId];
+  for (let i = 0; i < queue.length; i++) {
+    const target = queue[i];
+    for (const edge of canvas.edges) {
+      if (edge.target === target && !visited.has(edge.source)) {
+        visited.add(edge.source);
+        queue.push(edge.source);
+      }
+    }
+  }
+  visited.delete(nodeId);
+  return visited;
+}
+
+export function executionInputDigest(
+  canvas: CanvasDocument,
+  nodeId: string,
+  entities: ProjectMetadata['entities'],
+): string | undefined {
+  const deps = withReferenceDependencies(canvas, entities);
+  const ancestors = [...upstreamAncestors(deps, nodeId)].sort();
+  const targets = new Set<string>([nodeId, ...ancestors]);
+  const byId = new Map(canvas.nodes.map(node => [node.id, node]));
+  const self = byId.get(nodeId);
+  if (!self) return undefined;
+  const ancestorEntries: Array<[string, unknown]> = [];
+  for (const id of ancestors) {
+    const anc = byId.get(id);
+    if (!anc) return undefined;
+    ancestorEntries.push([id, canonicalize(stripKeys(anc.data))]);
+  }
+  const incomingEdges = deps.edges
+    .filter(edge => targets.has(edge.target))
+    .map(edge => JSON.stringify(canonicalize(edge)))
+    .sort();
+  return createHash('sha256').update(JSON.stringify([
+    canonicalize(canvas.consistencyLock ?? null),
+    incomingEdges,
+    canonicalize(stripKeys(self.data, selfExcludedKeys)),
+    ancestorEntries,
+  ])).digest('hex');
+}
+
+export function stampStaleCleanDigests(
+  existing: CanvasDocument,
+  updated: CanvasDocument,
+  entities: ProjectMetadata['entities'],
+  mediaBatches: boolean,
+): CanvasNode[] {
+  const existingById = mediaBatches ? new Map(existing.nodes.map(node => [node.id, node])) : undefined;
+  let changed = false;
+  const nodes = updated.nodes.map((node) => {
+    const currentDigest = node.data.staleCleanDigest;
+    if (!mediaBatches || (node.type !== 'image' && node.type !== 'video') || !node.data.stale) {
+      if (currentDigest === undefined) return node;
+      const data = { ...node.data };
+      delete data.staleCleanDigest;
+      changed = true;
+      return { ...node, data };
+    }
+    const prev = existingById!.get(node.id);
+    let nextDigest: string | undefined;
+    if (prev && !prev.data.stale && (prev.data.status === 'completed' || prev.data.status === 'error') &&
+        sameMediaSelection(prev.data, node.data)) {
+      nextDigest = executionInputDigest(existing, node.id, entities);
+    } else if (prev && prev.data.stale && sameMediaSelection(prev.data, node.data) &&
+        typeof prev.data.staleCleanDigest === 'string') {
+      nextDigest = prev.data.staleCleanDigest;
+    }
+    if (nextDigest === currentDigest) return node;
+    const data = { ...node.data };
+    if (nextDigest === undefined) delete data.staleCleanDigest;
+    else data.staleCleanDigest = nextDigest;
+    changed = true;
+    return { ...node, data };
+  });
+  return changed ? nodes : updated.nodes;
+}
 
 export function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) {
   const selected = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);

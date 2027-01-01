@@ -901,5 +901,186 @@ test('video legacy Undo to newer text-only take without imageInputs preserves ta
   assert.deepEqual(finalMedia.data.outputAssets, clean.nodes.find((n) => n.id === videoId)!.data.takeHistory![0].outputAssets);
 });
 
+for (const kind of ['image', 'video'] as const) {
+  test(`${kind} legacy Undo after unlocking a style preserves take 0 and submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+
+    // Generate take 0 with a locked style baked into take.prompt.
+    await f.store.updateCanvas(projectId, canvasId, {
+      consistencyLock: { locked: true, characterIds: [], stylePrompt: 'watercolor wash' },
+    });
+    assert.equal((await f.submit()).status, 200);
+    assert.equal(f.keys().length, 1);
+    const afterGen = await read();
+    assert.match(afterGen.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0].prompt, /watercolor wash/);
+
+    // Unlock the style without regenerating (clean snapshot now mismatches take0.prompt).
+    await f.store.updateCanvas(projectId, canvasId, {
+      consistencyLock: { locked: false, characterIds: [], stylePrompt: 'watercolor wash' },
+    });
+    const clean = await read();
+    assert.equal(clean.nodes.find((n) => n.id === nodeId)!.data.stale, false);
+
+    // Edit prompt (stamping staleCleanDigest from the unlocked clean snapshot), revert prompt, and save.
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, {
+      prompt: 'edited',
+      ...warning,
+    });
+    const editRes = await f.app.request(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: clean.revision, nodes: editedNodes, edges: clean.edges }),
+    });
+    assert.equal(editRes.status, 200, await editRes.text());
+    const edited = await read();
+    assert.equal(typeof edited.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, 'string');
+
+    const revertedNodes = structuredClone(edited.nodes);
+    revertedNodes.find((n) => n.id === nodeId)!.data.prompt = clean.nodes.find((n) => n.id === nodeId)!.data.prompt;
+    const revertRes = await f.app.request(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: edited.revision, nodes: revertedNodes, edges: edited.edges }),
+    });
+    assert.equal(revertRes.status, 200, await revertRes.text());
+    const latest = await read();
+    assert.equal(latest.nodes.find((n) => n.id === nodeId)!.data.stale, true);
+
+    // Older client restores clean unlocked snapshot without historyRestore.
+    const undoPut = await f.app.request(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }),
+    });
+    assert.equal(undoPut.status, 200, await undoPut.text());
+    const afterUndo = await read();
+    const undone = afterUndo.nodes.find((n) => n.id === nodeId)!;
+    assert.equal(undone.data.stale, false);
+    assert.equal(undone.data.staleCleanDigest, undefined);
+
+    const { useAppStore } = await loadCanvasStore(t);
+    const key = `${projectId}:${canvasId}`;
+    useAppStore.setState({
+      activeProjectId: projectId,
+      activeCanvasId: canvasId,
+      canvases: { [key]: afterUndo },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const result = await f.app.request(`${url}/run?wait=1`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(scope),
+        });
+        assert.equal(result.status, 200, await result.text());
+      },
+    });
+    await useAppStore.getState().runStaleNodes();
+
+    const finalMedia = (await read()).nodes.find((n) => n.id === nodeId)!;
+    assert.equal(f.keys().length, 1);
+    assert.equal(finalMedia.data.activeTakeIndex, 0);
+    assert.equal(finalMedia.data.takeHistory?.length, 1);
+    assert.deepEqual(finalMedia.data.outputAssets, clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0].outputAssets);
+  });
+
+  test(`${kind} legacy Undo after one-off prompt and aspectRatio overrides preserves take 0 and submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+
+    const start = await read();
+    start.nodes.find((n) => n.id === nodeId)!.data.aspectRatio = '16:9';
+    await f.store.updateCanvas(projectId, canvasId, { nodes: start.nodes });
+
+    // Generate take 0 with one-off prompt and aspectRatio overrides while node.data stays original.
+    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: 'override-prompt', aspectRatio: '1:1' }),
+    });
+    assert.equal(overrideRun.status, 200, await overrideRun.text());
+    assert.equal(f.keys().length, 1);
+
+    const clean = await read();
+    const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
+    assert.equal(cleanNode.data.prompt, 'original');
+    assert.equal(cleanNode.data.aspectRatio, '16:9');
+    assert.equal(cleanNode.data.takeHistory![0].prompt, 'override-prompt');
+    assert.equal(cleanNode.data.takeHistory![0].aspectRatio, '1:1');
+    assert.equal(cleanNode.data.stale, false);
+
+    // Edit prompt & aspectRatio, revert back to original, and save.
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, {
+      prompt: 'edited',
+      aspectRatio: '9:16',
+      ...warning,
+    });
+    const editRes = await f.app.request(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: clean.revision, nodes: editedNodes, edges: clean.edges }),
+    });
+    assert.equal(editRes.status, 200, await editRes.text());
+    const edited = await read();
+    assert.equal(typeof edited.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, 'string');
+
+    const revertedNodes = structuredClone(edited.nodes);
+    Object.assign(revertedNodes.find((n) => n.id === nodeId)!.data, {
+      prompt: 'original',
+      aspectRatio: '16:9',
+    });
+    const revertRes = await f.app.request(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: edited.revision, nodes: revertedNodes, edges: edited.edges }),
+    });
+    assert.equal(revertRes.status, 200, await revertRes.text());
+    const latest = await read();
+    assert.equal(latest.nodes.find((n) => n.id === nodeId)!.data.stale, true);
+
+    // Older client restores clean snapshot without historyRestore.
+    const undoPut = await f.app.request(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }),
+    });
+    assert.equal(undoPut.status, 200, await undoPut.text());
+    const afterUndo = await read();
+    const undone = afterUndo.nodes.find((n) => n.id === nodeId)!;
+    assert.equal(undone.data.stale, false);
+    assert.equal(undone.data.staleCleanDigest, undefined);
+
+    const { useAppStore } = await loadCanvasStore(t);
+    const key = `${projectId}:${canvasId}`;
+    useAppStore.setState({
+      activeProjectId: projectId,
+      activeCanvasId: canvasId,
+      canvases: { [key]: afterUndo },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const result = await f.app.request(`${url}/run?wait=1`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(scope),
+        });
+        assert.equal(result.status, 200, await result.text());
+      },
+    });
+    await useAppStore.getState().runStaleNodes();
+
+    const finalMedia = (await read()).nodes.find((n) => n.id === nodeId)!;
+    assert.equal(f.keys().length, 1);
+    assert.equal(finalMedia.data.activeTakeIndex, 0);
+    assert.equal(finalMedia.data.takeHistory?.length, 1);
+    assert.deepEqual(finalMedia.data.outputAssets, cleanNode.data.takeHistory![0].outputAssets);
+  });
+}
+
 
 
