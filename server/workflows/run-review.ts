@@ -335,9 +335,9 @@ async function isProvenOutdated(
       if (currentKey !== order.imageInputs.key) {
         const matchesNewer = newerTakes.some(newer => {
           const newerOrder = project.videoOrders?.findLast(
-            item => item.canvasId === canvas.id && item.nodeId === node.id && item.take?.id === newer.id && item.imageInputs,
+            item => item.canvasId === canvas.id && item.nodeId === node.id && item.take?.id === newer.id,
           );
-          return newerOrder?.imageInputs?.key === currentKey;
+          return Boolean(newerOrder) && (newerOrder!.imageInputs?.key ?? '[]') === currentKey;
         });
         if (!matchesNewer) return true;
       }
@@ -474,18 +474,19 @@ export async function retainOutdatedWarnings(
 
   let changed = false;
   const nodes = [...canvas.nodes];
+  const retainedIds = new Set<string>();
   const remaining: typeof eligible = [];
   for (const candidate of eligible) {
     if (await isProvenOutdated(store, project, canvas, candidate.node, candidate.take, candidate.newerTakes)) {
       nodes[candidate.index] = retainNode(candidate.node, candidate.prev);
+      retainedIds.add(candidate.node.id);
       changed = true;
     } else {
       remaining.push(candidate);
     }
   }
-  if (remaining.length) {
+  if (remaining.length && retainedIds.size) {
     const deps = withReferenceDependencies(canvas, project.entities);
-    const byId = new Map(nodes.map(node => [node.id, node]));
     let propagated = true;
     while (propagated && remaining.length) {
       propagated = false;
@@ -493,14 +494,14 @@ export async function retainOutdatedWarnings(
         const { index, node, prev } = remaining[i];
         let staleAncestor = false;
         for (const ancId of upstreamAncestors(deps, node.id)) {
-          if (byId.get(ancId)?.data.stale) {
+          if (retainedIds.has(ancId)) {
             staleAncestor = true;
             break;
           }
         }
         if (!staleAncestor) continue;
         nodes[index] = retainNode(node, prev);
-        byId.set(node.id, nodes[index]);
+        retainedIds.add(node.id);
         remaining.splice(i, 1);
         changed = true;
         propagated = true;

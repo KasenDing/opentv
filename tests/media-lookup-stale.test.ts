@@ -650,4 +650,256 @@ for (const kind of ['image', 'video'] as const) {
   }
 }
 
+for (const kind of ['image', 'video'] as const) {
+  for (const variant of ['normal', 'conflict-retry', 'historical'] as const) {
+    test(`${kind} legacy Undo with pre-existing stale upstream (${variant}) runs only upstream and preserves downstream take 0`, async (t) => {
+      const f = await setup(t, kind, 1);
+      const [projectId, canvasId, downId] = f.args;
+      const upstreamId = 'upstream-img';
+      const url = f.url.split('/nodes/')[0];
+      const read = () => f.store.getCanvas(projectId, canvasId);
+      const runNode = async (id: string) => {
+        const res = await f.app.request(`${url}/nodes/${id}/run?wait=1`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        });
+        assert.equal(res.status, 200, await res.text());
+      };
+
+      const initial = await read();
+      const downNode = initial.nodes.find((n) => n.id === downId)!;
+      downNode.data.mode = kind === 'video' ? 'image-to-video' : 'image-to-image';
+      downNode.data.prompt = 'd-first';
+      initial.nodes.push({
+        id: upstreamId,
+        type: 'image',
+        position: { x: 0, y: 0 },
+        data: {
+          nodeType: 'image',
+          label: 'Upstream',
+          status: 'idle',
+          model: 'opendesign:nano-banana-3',
+          providerId: 'opendesign-account',
+          mode: 'text-to-image',
+          prompt: 'u-v1',
+          batchCount: 1,
+        },
+      });
+      await f.store.updateCanvas(projectId, canvasId, {
+        nodes: initial.nodes,
+        edges: [{ id: 'up-to-down', source: upstreamId, target: downId }],
+      });
+
+      // Generate upstream, then mark upstream stale before generating downstream.
+      await runNode(upstreamId);
+      const afterUp = await read();
+      const up = afterUp.nodes.find((n) => n.id === upstreamId)!;
+      up.data.prompt = 'u-v2';
+      Object.assign(up.data, warning);
+      await f.store.updateCanvas(projectId, canvasId, { nodes: afterUp.nodes });
+
+      await runNode(downId);
+      if (variant === 'historical') {
+        const afterDown0 = await read();
+        afterDown0.nodes.find((n) => n.id === downId)!.data.prompt = 'd-second';
+        await f.store.updateCanvas(projectId, canvasId, { nodes: afterDown0.nodes });
+        await runNode(downId);
+        const afterDown1 = await read();
+        const d1 = afterDown1.nodes.find((n) => n.id === downId)!;
+        d1.data.activeTakeIndex = 0;
+        d1.data.outputAssets = d1.data.takeHistory![0].outputAssets;
+        d1.data.stale = false;
+        d1.data.staleReason = undefined;
+        d1.data.staleSince = undefined;
+        await f.store.updateCanvas(projectId, canvasId, { nodes: afterDown1.nodes });
+      }
+      const clean = await read();
+      const expectedKeys = f.keys().length;
+      const expectedTakes = variant === 'historical' ? 2 : 1;
+      assert.equal(clean.nodes.find((n) => n.id === upstreamId)!.data.stale, true);
+      assert.equal(clean.nodes.find((n) => n.id === downId)!.data.stale, false);
+
+      // Edit and revert downstream prompt while keeping stale warning, then save.
+      const savedNodes = structuredClone(clean.nodes);
+      Object.assign(savedNodes.find((n) => n.id === downId)!.data, {
+        stale: true,
+        staleReason: 'Parameters changed',
+        staleSince: '2026-01-01T00:00:02.000Z',
+      });
+      const saveRes = await f.app.request(url, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ expectedRevision: clean.revision, nodes: savedNodes, edges: clean.edges }),
+      });
+      assert.equal(saveRes.status, 200, await saveRes.text());
+      const latest = await read();
+
+      if (variant === 'conflict-retry') {
+        const conflictPut = await f.app.request(url, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({ expectedRevision: clean.revision, nodes: clean.nodes, edges: clean.edges }),
+        });
+        assert.equal(conflictPut.status, 409);
+      }
+      const undoPut = await f.app.request(url, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }),
+      });
+      assert.equal(undoPut.status, 200, await undoPut.text());
+
+      const afterUndo = await read();
+      assert.equal(afterUndo.nodes.find((n) => n.id === upstreamId)!.data.stale, true);
+      assert.equal(afterUndo.nodes.find((n) => n.id === downId)!.data.stale, false);
+
+      const { useAppStore } = await loadCanvasStore(t);
+      const key = `${projectId}:${canvasId}`;
+      useAppStore.setState({
+        activeProjectId: projectId,
+        activeCanvasId: canvasId,
+        canvases: { [key]: afterUndo },
+        pushToast: () => {},
+        runWorkflow: async (scope: { nodeIds: string[] }) => {
+          const result = await f.app.request(`${url}/run?wait=1`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(scope),
+          });
+          assert.equal(result.status, 200, await result.text());
+        },
+      });
+      await useAppStore.getState().runStaleNodes();
+
+      const finalCanvas = await read();
+      const finalDown = finalCanvas.nodes.find((n) => n.id === downId)!;
+      assert.equal(f.keys().length, expectedKeys + 1);
+      assert.equal(finalCanvas.nodes.find((n) => n.id === upstreamId)!.data.stale, false);
+      assert.equal(finalDown.data.activeTakeIndex, 0);
+      assert.equal(finalDown.data.takeHistory?.length, expectedTakes);
+      assert.deepEqual(finalDown.data.outputAssets, clean.nodes.find((n) => n.id === downId)!.data.takeHistory![0].outputAssets);
+    });
+  }
+}
+
+test('video legacy Undo to newer text-only take without imageInputs preserves take 0 and submits 0 requests', async (t) => {
+  const f = await setup(t, 'video', 1);
+  const [projectId, canvasId, videoId] = f.args;
+  const upstreamId = 'upstream-img';
+  const url = f.url.split('/nodes/')[0];
+  const read = () => f.store.getCanvas(projectId, canvasId);
+  const runNode = async (id: string) => {
+    const res = await f.app.request(`${url}/nodes/${id}/run?wait=1`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 200, await res.text());
+  };
+
+  // Generate upstream image, then video take 0 from that image (image-to-video).
+  const initial = await read();
+  const vid0 = initial.nodes.find((n) => n.id === videoId)!;
+  vid0.data.mode = 'image-to-video';
+  vid0.data.prompt = 'with-image';
+  initial.nodes.push({
+    id: upstreamId,
+    type: 'image',
+    position: { x: 0, y: 0 },
+    data: {
+      nodeType: 'image',
+      label: 'Upstream',
+      status: 'idle',
+      model: 'opendesign:nano-banana-3',
+      providerId: 'opendesign-account',
+      mode: 'text-to-image',
+      prompt: 'ref-img',
+      batchCount: 1,
+    },
+  });
+  await f.store.updateCanvas(projectId, canvasId, {
+    nodes: initial.nodes,
+    edges: [{ id: 'img-to-vid', source: upstreamId, target: videoId }],
+  });
+  await runNode(upstreamId);
+  await runNode(videoId);
+
+  // Disconnect image and generate video take 1 with no image (text-to-video, imageInputs omitted).
+  const mid = await read();
+  const vid1 = mid.nodes.find((n) => n.id === videoId)!;
+  vid1.data.mode = 'text-to-video';
+  vid1.data.prompt = 'text-only';
+  await f.store.updateCanvas(projectId, canvasId, { nodes: mid.nodes, edges: [] });
+  await runNode(videoId);
+  assert.equal(f.keys().length, 3);
+
+  const project = await f.store.getProject(projectId);
+  const afterSecond = await read();
+  const media = afterSecond.nodes.find((n) => n.id === videoId)!;
+  assert.equal(media.data.takeHistory?.length, 2);
+  const newerOrder = project.videoOrders?.findLast(
+    (item) => item.canvasId === canvasId && item.nodeId === videoId && item.take?.id === media.data.takeHistory![1].id,
+  );
+  assert.ok(newerOrder);
+  assert.equal(newerOrder.imageInputs, undefined);
+
+  // Select historical take 0 while keeping the text-only state, then edit/revert/save/Undo.
+  media.data.activeTakeIndex = 0;
+  media.data.outputAssets = media.data.takeHistory![0].outputAssets;
+  media.data.stale = false;
+  media.data.staleReason = undefined;
+  media.data.staleSince = undefined;
+  await f.store.updateCanvas(projectId, canvasId, { nodes: afterSecond.nodes });
+  const clean = await read();
+
+  const savedNodes = structuredClone(clean.nodes);
+  Object.assign(savedNodes.find((n) => n.id === videoId)!.data, warning);
+  const saveRes = await f.app.request(url, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ expectedRevision: clean.revision, nodes: savedNodes, edges: clean.edges }),
+  });
+  assert.equal(saveRes.status, 200, await saveRes.text());
+  const latest = await read();
+  assert.equal(latest.nodes.find((n) => n.id === videoId)!.data.stale, true);
+
+  const undoPut = await f.app.request(url, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }),
+  });
+  assert.equal(undoPut.status, 200, await undoPut.text());
+  const afterUndo = await read();
+  const undoneMedia = afterUndo.nodes.find((n) => n.id === videoId)!;
+  assert.equal(undoneMedia.data.stale, false);
+  assert.equal(undoneMedia.data.activeTakeIndex, 0);
+  assert.equal(undoneMedia.data.takeHistory?.length, 2);
+
+  const { useAppStore } = await loadCanvasStore(t);
+  const key = `${projectId}:${canvasId}`;
+  useAppStore.setState({
+    activeProjectId: projectId,
+    activeCanvasId: canvasId,
+    canvases: { [key]: afterUndo },
+    pushToast: () => {},
+    runWorkflow: async (scope: { nodeIds: string[] }) => {
+      const result = await f.app.request(`${url}/run?wait=1`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(scope),
+      });
+      assert.equal(result.status, 200, await result.text());
+    },
+  });
+  await useAppStore.getState().runStaleNodes();
+
+  const finalMedia = (await read()).nodes.find((n) => n.id === videoId)!;
+  assert.equal(f.keys().length, 3);
+  assert.equal(finalMedia.data.activeTakeIndex, 0);
+  assert.equal(finalMedia.data.takeHistory?.length, 2);
+  assert.deepEqual(finalMedia.data.outputAssets, clean.nodes.find((n) => n.id === videoId)!.data.takeHistory![0].outputAssets);
+});
+
+
 
