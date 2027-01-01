@@ -225,7 +225,7 @@ export const AgentModelPicker = React.memo<AgentModelPickerProps>(({
   }, [railAgents, canonicalAgentId]);
   const selectable = availableAgents.includes(activeAgent);
   const selectedModelMeta = getAgentModelItems(activeAgent).find((m) => m.id === modelId);
-  const activeReasoningMatched = resolveEffectiveReasoning(activeAgent, modelId, reasoning) ?? null;
+  const activeReasoningMatched = resolveEffectiveReasoning(activeAgent.id === 'opentv-native' ? undefined : activeAgent, modelId, reasoning) ?? null;
 
   const isFavoritesTab = activeTab === FAVORITES_TAB_ID;
   const browsingAgent = !isFavoritesTab

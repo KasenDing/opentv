@@ -1,4 +1,4 @@
-import { getAgentModelItems, matchSupportedReasoning } from './agent-utils.ts';
+import { matchSupportedReasoning } from './agent-utils.ts';
 import type { LocalAgentInfo } from './types.ts';
 
 export function resolveEffectiveReasoning(
@@ -8,11 +8,17 @@ export function resolveEffectiveReasoning(
 ): string | undefined {
   const candidate = reasoning?.trim();
   if (!candidate || candidate === 'default') return undefined;
-  const modelMeta = modelId && modelId !== 'default'
-    ? getAgentModelItems(agent).find((item) => item.id === modelId)
-    : undefined;
+  const items = agent?.modelItems;
+  if (!items?.length || !modelId || modelId === 'default') return candidate;
+  const modelMeta = items.find((item) => item.id === modelId);
   if (!modelMeta) return candidate;
-  return matchSupportedReasoning(modelMeta.reasoning, candidate) ?? undefined;
+  const levels = modelMeta.reasoning;
+  const matched = matchSupportedReasoning(levels, candidate);
+  if (matched) return matched;
+  if (levels?.length && candidate.toLowerCase() === 'max') {
+    return levels.find((item) => ['xhigh', 'extra', 'ultra'].includes(item.toLowerCase()));
+  }
+  return undefined;
 }
 
 export function resolveSubmittedReasoning(

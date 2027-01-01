@@ -4,14 +4,13 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import puppeteer, { type Browser } from 'puppeteer-core';
 import { AgentRuntime } from '../server/agents/runtime.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { ProviderService } from '../server/providers/store.ts';
 import type { LocalAgentInfo } from '../shared/types.ts';
 import type { OpenTvServerHandle } from '../server/index.ts';
 import { canvasFixture, loadUi } from './helpers/agent-context-fixture.ts';
-import { resolveChromeBinary } from './helpers/browser.ts';
+import { launchBrowser, resolveChromeBinary, type TestBrowser } from './helpers/browser.ts';
 
 function makeDshAgent(reasoning?: string[], modelId = 'model-r'): LocalAgentInfo {
   return {
@@ -128,6 +127,34 @@ test('agentSend aligns outgoing reasoning with refreshed model catalog', async (
   }), true);
   assert.equal(sent.at(-1)?.reasoning, 'xhigh');
 
+  // Consecutive alias round-trip: xhigh -> max -> xhigh preserves equivalent effort.
+  reset(['low', 'max'], 'xhigh');
+  assert.equal(await store.getState().startAgentTurn('p', 's1', {
+    canvasId: 'a', content: 'to max', reasoning: 'xhigh',
+  }), true);
+  assert.equal(sent.at(-1)?.reasoning, 'max');
+  reset(['low', 'xhigh'], 'max');
+  assert.equal(await store.getState().startAgentTurn('p', 's1', {
+    canvasId: 'a', content: 'back to xhigh', reasoning: 'max',
+  }), true);
+  assert.equal(sent.at(-1)?.reasoning, 'xhigh');
+
+  // Missing capability metadata (models only, no modelItems): retains saved preference.
+  const bareAgent: LocalAgentInfo = {
+    id: 'dsh', label: 'DeepSeek Harness', bin: 'dsh', installed: true,
+    probeState: 'ready', auth: 'ready', supportsMcp: true, models: ['model-r'],
+  };
+  store.setState({
+    sessions: { p: [makeDshSession('high')] },
+    activeSessionId: { 'p:a': 's1' },
+    allLocalAgents: [bareAgent],
+    localAgents: [bareAgent],
+  });
+  assert.equal(await store.getState().startAgentTurn('p', 's1', {
+    canvasId: 'a', content: 'bare catalog', reasoning: 'high',
+  }), true);
+  assert.equal(sent.at(-1)?.reasoning, 'high');
+
   // Draft launch with stale defaultAgent.reasoning: omits unsupported effort on create and turn.
   sent.length = 0;
   reset(['low', 'medium']);
@@ -232,7 +259,7 @@ test('browser picker and Send stay consistent after catalog refresh removes reas
   const home = await mkdtemp(path.join(await realpath(os.tmpdir()), 'opentv-reasoning-browser-'));
 
   let handle: OpenTvServerHandle | undefined;
-  let browser: Browser | undefined;
+  let browser: TestBrowser | undefined;
   t.after(async () => {
     await browser?.close();
     await handle?.close();
@@ -250,13 +277,13 @@ test('browser picker and Send stay consistent after catalog refresh removes reas
   });
   const { project } = await handle.store.createProject({ name: 'Reasoning Test' });
   const canvasId = project.activeCanvasId ?? project.canvases[0].id;
+  const crossCanvas = await handle.store.createCanvas(project.id, { name: 'Cross Agent' });
+  await handle.agentRuntime.createSession(project.id, {
+    canvasId: crossCanvas.id, agentId: 'hermes', modelId: 'model-h',
+  });
   const { url } = await handle.listen(0, '127.0.0.1');
 
-  browser = await puppeteer.launch({
-    executablePath: chrome,
-    userDataDir: path.join(home, 'profile'),
-    args: ['--no-sandbox', '--disable-gpu'],
-  });
+  browser = await launchBrowser(t, { executablePath: chrome, args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   await page.setViewport({ width: 1440, height: 900 });
   page.setDefaultTimeout(10_000);
@@ -264,7 +291,19 @@ test('browser picker and Send stay consistent after catalog refresh removes reas
 
   let catalogLevels: string[] | undefined = ['low', 'medium', 'high'];
   let catalogModelId = 'model-r';
+  let opencodeInstalled = true;
   const turns: Array<Record<string, unknown>> = [];
+  const makeHermes = (): LocalAgentInfo => ({
+    id: 'hermes', label: 'Hermes', bin: 'hermes', installed: true, probeState: 'ready',
+    auth: 'ready', supportsMcp: true, models: ['model-h'],
+    modelItems: [{ id: 'model-h', label: 'Model H', source: 'cli', reasoning: ['low', 'high'] }],
+  });
+  const makeOpencode = (): LocalAgentInfo => ({
+    id: 'opencode', label: 'OpenCode', bin: 'opencode', installed: opencodeInstalled,
+    probeState: opencodeInstalled ? 'ready' : undefined,
+    auth: 'ready', supportsMcp: true, models: opencodeInstalled ? ['model-o'] : [],
+    modelItems: opencodeInstalled ? [{ id: 'model-o', label: 'Model O', source: 'cli', reasoning: ['low'] }] : [],
+  });
 
   page.on('request', (req) => {
     const parsed = new URL(req.url());
@@ -272,7 +311,7 @@ test('browser picker and Send stay consistent after catalog refresh removes reas
     if (parsed.pathname === '/api/agents' && req.method() === 'GET') {
       return void req.respond({
         contentType: 'application/json',
-        body: JSON.stringify({ agents: [makeDshAgent(catalogLevels, catalogModelId)] }),
+        body: JSON.stringify({ agents: [makeDshAgent(catalogLevels, catalogModelId), makeHermes(), makeOpencode()] }),
       });
     }
     if (parsed.pathname.endsWith('/turn') && req.method() === 'POST') {
@@ -286,9 +325,9 @@ test('browser picker and Send stay consistent after catalog refresh removes reas
           session: {
             id: parsed.pathname.split('/').at(-2),
             projectId: project.id,
-            canvasId,
-            agentId: 'dsh',
-            modelId: 'model-r',
+            canvasId: typeof body.canvasId === 'string' ? body.canvasId : canvasId,
+            agentId: typeof body.agentId === 'string' ? body.agentId : 'dsh',
+            modelId: typeof body.modelId === 'string' ? body.modelId : 'model-r',
             ...(nextReasoning ? { reasoning: nextReasoning } : {}),
             messages: [],
             state: 'idle',
@@ -381,4 +420,51 @@ test('browser picker and Send stay consistent after catalog refresh removes reas
   assert.equal(missingModelTurn.reasoning, 'high');
   await refreshCatalog(['low', 'high'], 'model-r');
   await page.waitForSelector(`${picker}[data-agent="dsh"][data-value="model-r"][data-reasoning="high"]`);
+
+  // 5. Consecutive alias refresh round-trip: xhigh -> max -> send -> xhigh -> send.
+  await refreshCatalog(['low', 'xhigh']);
+  await selectEffort('xhigh');
+  await refreshCatalog(['low', 'max']);
+  await page.waitForSelector(`${picker}[data-agent="dsh"][data-value="model-r"][data-reasoning="max"]`);
+  const toMaxTurn = await sendMessage('to max');
+  assert.equal(toMaxTurn.reasoning, 'max');
+  await refreshCatalog(['low', 'xhigh']);
+  await page.waitForSelector(`${picker}[data-agent="dsh"][data-value="model-r"][data-reasoning="xhigh"]`);
+  const backToXhighTurn = await sendMessage('back to xhigh');
+  assert.equal(backToXhighTurn.reasoning, 'xhigh');
+
+  // 6. AgentPanel cross-agent guard: hermes session without stored reasoning ignores dsh's default high.
+  await fetch(`${url}/api/settings`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultAgent: { agentId: 'dsh', modelId: 'model-r', reasoning: 'high' } }),
+  });
+  await page.goto(`${url}/projects/${project.id}/canvas/${crossCanvas.id}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector(`${picker}[data-agent="hermes"][data-value="model-h"][data-reasoning="default"]`);
+  const crossTurn = await sendMessage('hermes without reasoning');
+  assert.equal(crossTurn.agentId, 'hermes');
+  assert.equal(crossTurn.modelId, 'model-h');
+  assert.equal(crossTurn.reasoning, undefined);
+
+  // 7. HomeView default-agent fallback: falling back from unavailable draft agent shows and keeps default reasoning.
+  await fetch(`${url}/api/settings`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultAgent: { agentId: 'opentv-native', reasoning: 'high' } }),
+  });
+  await page.goto(`${url}/`, { waitUntil: 'domcontentloaded' });
+  const homePicker = '[data-testid="home-agent-picker"]';
+  await page.waitForSelector(homePicker);
+  await page.click(homePicker);
+  await page.waitForSelector('.otv-picker-popover [data-picker-agent="opencode"]', { visible: true });
+  await page.click('.otv-picker-popover [data-picker-agent="opencode"]');
+  await page.waitForSelector('.otv-picker-popover [data-picker-model="model-o"]', { visible: true });
+  await page.click('.otv-picker-popover [data-picker-model="model-o"]');
+  await page.waitForSelector('.otv-picker-popover [data-picker-thinking="low"]', { visible: true });
+  await page.click('.otv-picker-popover [data-picker-thinking="low"]');
+  await page.waitForSelector(`${homePicker}[data-agent="opencode"][data-value="model-o"][data-reasoning="low"]`);
+  opencodeInstalled = false;
+  const homeRefresh = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/agents');
+  await page.click(homePicker);
+  await homeRefresh;
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(`${homePicker}[data-agent="opentv-native"][data-reasoning="high"]`);
 });

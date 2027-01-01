@@ -177,6 +177,9 @@ describe('OpenDesign TV Super Agent parity utilities', () => {
     assert.equal(resolveEffectiveReasoning(agentWithLevels, 'default', 'high'), 'high');
     assert.equal(resolveEffectiveReasoning(agentWithLevels, 'model-a', 'default'), undefined);
     assert.equal(resolveEffectiveReasoning(agentWithLevels, 'model-a', '   '), undefined);
+    assert.equal(resolveEffectiveReasoning({ models: ['local/model'] }, 'local/model', 'high'), 'high');
+    assert.equal(resolveEffectiveReasoning(agentCaseAlias, 'model-a', 'max'), 'xhigh');
+    assert.equal(resolveEffectiveReasoning(agentWithLevels, 'model-a', 'max'), undefined);
   });
 
   it('finds ChoiceCard origin turn and detects latest turn cleanly', () => {
