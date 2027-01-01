@@ -333,6 +333,92 @@ async function isProvenOutdated(
   return false;
 }
 
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (!value || typeof value !== 'object') return value;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    const entry = (value as Record<string, unknown>)[key];
+    if (entry !== undefined) sorted[key] = canonicalize(entry);
+  }
+  return sorted;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
+function stripKeys(data: CanvasNode['data'], extraKeys: readonly string[] = []): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...data };
+  for (const key of transientExecutionKeys) delete copy[key];
+  delete copy.lastCostUsd;
+  for (const key of extraKeys) delete copy[key];
+  return copy;
+}
+
+const selfExcludedKeys = ['takeHistory', 'activeTakeIndex', 'outputAssets', 'outputText'] as const;
+
+function upstreamAncestors(canvas: CanvasDocument, nodeId: string): Set<string> {
+  const visited = new Set<string>([nodeId]);
+  const queue = [nodeId];
+  for (let i = 0; i < queue.length; i++) {
+    const target = queue[i];
+    for (const edge of canvas.edges) {
+      if (edge.target === target && !visited.has(edge.source)) {
+        visited.add(edge.source);
+        queue.push(edge.source);
+      }
+    }
+  }
+  visited.delete(nodeId);
+  return visited;
+}
+
+function normalizedIncomingEdges(canvas: CanvasDocument, targets: ReadonlySet<string>): string {
+  const edges = canvas.edges
+    .filter(edge => targets.has(edge.target))
+    .map(canonicalJson)
+    .sort();
+  return JSON.stringify(edges);
+}
+
+function sameExecutionInputs(
+  existing: CanvasDocument,
+  canvas: CanvasDocument,
+  nodeId: string,
+  entities: ProjectMetadata['entities'],
+): boolean {
+  if (canonicalJson(existing.consistencyLock ?? null) !== canonicalJson(canvas.consistencyLock ?? null)) {
+    return false;
+  }
+  const prevDeps = withReferenceDependencies(existing, entities);
+  const nextDeps = withReferenceDependencies(canvas, entities);
+  const prevAncestors = upstreamAncestors(prevDeps, nodeId);
+  const nextAncestors = upstreamAncestors(nextDeps, nodeId);
+  const targets = new Set<string>([nodeId, ...prevAncestors, ...nextAncestors]);
+  if (normalizedIncomingEdges(prevDeps, targets) !== normalizedIncomingEdges(nextDeps, targets)) {
+    return false;
+  }
+  const prevNodes = new Map(existing.nodes.map(node => [node.id, node]));
+  const nextNodes = new Map(canvas.nodes.map(node => [node.id, node]));
+  const prevSelf = prevNodes.get(nodeId);
+  const nextSelf = nextNodes.get(nodeId);
+  if (!prevSelf || !nextSelf) return false;
+  if (canonicalJson(stripKeys(prevSelf.data, selfExcludedKeys)) !==
+      canonicalJson(stripKeys(nextSelf.data, selfExcludedKeys))) {
+    return false;
+  }
+  for (const id of prevAncestors) {
+    const prevAnc = prevNodes.get(id);
+    const nextAnc = nextNodes.get(id);
+    if (!prevAnc || !nextAnc) return false;
+    if (canonicalJson(stripKeys(prevAnc.data)) !== canonicalJson(stripKeys(nextAnc.data))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function retainOutdatedWarnings(
   store: ProjectStore,
   projectId: string,
@@ -357,6 +443,7 @@ export async function retainOutdatedWarnings(
   let changed = false;
   const nodes = [...canvas.nodes];
   for (const { index, node, prev, take } of candidates) {
+    if (!sameExecutionInputs(existing, canvas, node.id, project.entities)) continue;
     if (!await isProvenOutdated(store, project, canvas, node, take)) continue;
     nodes[index] = {
       ...node,
