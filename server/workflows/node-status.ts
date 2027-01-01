@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { CanvasDocument, CanvasNode, CanvasNodeData, NodeStatus, ProjectMetadata, WorkflowJob } from '../../shared/types.ts';
+import { imageAspectRatio } from '../../shared/image-ratios.ts';
+import type { AspectRatio, CanvasDocument, CanvasNode, CanvasNodeData, NodeStatus, WorkflowJob } from '../../shared/types.ts';
 
 export const transientExecutionKeys = new Set([
   'status', 'lastJobId', 'videoOrderCheck', 'lastDurationMs', 'errorMessage', 'errorCode', 'rejectedImage', 'batchWarning',
@@ -51,7 +52,8 @@ function normalizePresets(value: unknown): unknown {
   return value === null ? undefined : value;
 }
 
-function pickKeys(data: CanvasNodeData, keys: readonly string[]): Record<string, unknown> {
+function pickKeys(node: CanvasNode, keys: readonly string[], projectAspectRatio?: AspectRatio): Record<string, unknown> {
+  const { data } = node;
   const copy: Record<string, unknown> = {};
   for (const key of keys) {
     let value: unknown = data[key];
@@ -61,12 +63,17 @@ function pickKeys(data: CanvasNodeData, keys: readonly string[]): Record<string,
       if (value === '') continue;
     } else if (arrayInputKeys.has(key) && Array.isArray(value) && value.length === 0) {
       continue;
+    } else if (key === 'generateAudio' && value === false) {
+      continue;
     } else if (key === 'presets') {
       value = normalizePresets(value);
       if (value === undefined) continue;
     }
     copy[key] = value;
   }
+  const ratio = copy.aspectRatio as AspectRatio | undefined;
+  if (node.type === 'image') copy.aspectRatio = imageAspectRatio(ratio, projectAspectRatio);
+  else if (node.type === 'video') copy.aspectRatio = ratio ?? projectAspectRatio ?? '9:16';
   return copy;
 }
 
@@ -104,7 +111,10 @@ function structuralEdgeJson(edge: CanvasDocument['edges'][number]): string {
   return JSON.stringify([edge.source, edge.target, edge.sourceHandle ?? null, edge.targetHandle ?? null]);
 }
 
-export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (nodeId: string) => string | undefined } {
+export function createExecutionDigestIndex(
+  canvas: CanvasDocument,
+  projectAspectRatio?: AspectRatio,
+): { digest: (nodeId: string) => string | undefined } {
   let byId: Map<string, CanvasNode> | undefined;
   let parentsByTarget: Map<string, string[]> | undefined;
   let incomingByTarget: Map<string, string[]> | undefined;
@@ -140,7 +150,7 @@ export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (n
   const selfJson = (id: string): string => {
     let cached = selfJsonCache.get(id);
     if (cached === undefined) {
-      cached = JSON.stringify(canonicalize(pickKeys(byId!.get(id)!.data, selfInputKeys)));
+      cached = JSON.stringify(canonicalize(pickKeys(byId!.get(id)!, selfInputKeys, projectAspectRatio)));
       selfJsonCache.set(id, cached);
     }
     return cached;
@@ -149,7 +159,7 @@ export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (n
   const ancestorJson = (id: string): string => {
     let cached = ancestorJsonCache.get(id);
     if (cached === undefined) {
-      cached = JSON.stringify(canonicalize(pickKeys(byId!.get(id)!.data, ancestorInputKeys)));
+      cached = JSON.stringify(canonicalize(pickKeys(byId!.get(id)!, ancestorInputKeys, projectAspectRatio)));
       ancestorJsonCache.set(id, cached);
     }
     return cached;
@@ -224,8 +234,7 @@ export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (n
     const sccDigest: Array<string | null> = Array.from({ length: sccs.length }, () => null);
     const sccCyclic: boolean[] = Array.from({ length: sccs.length }, () => false);
     const sccMeta: Array<{
-      pos: Map<string, number>; sccEdges: string[]; upstream: Array<[string, string]>;
-      prefix: string[]; suffix: string[];
+      pos: Map<string, number>; sharedDigest: string; prefix: string[]; suffix: string[];
     } | null> = Array.from({ length: sccs.length }, () => null);
 
     for (let sid = 0; sid < sccs.length; sid++) {
@@ -273,8 +282,9 @@ export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (n
       for (let i = k - 1; i >= 0; i--) {
         suffix[i] = sha256(JSON.stringify([suffix[i + 1], ancEntries[i][0], ancEntries[i][1]]));
       }
-      sccDigest[sid] = sha256(JSON.stringify([sccEdges, upstream, ancEntries]));
-      sccMeta[sid] = { pos, sccEdges, upstream, prefix, suffix };
+      const sharedDigest = sha256(JSON.stringify([sccEdges, upstream]));
+      sccDigest[sid] = sha256(JSON.stringify([sharedDigest, ancEntries]));
+      sccMeta[sid] = { pos, sharedDigest, prefix, suffix };
     }
 
     const nodeCache = new Map<string, string | null>();
@@ -290,7 +300,7 @@ export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (n
       }
       const idx = meta.pos.get(nodeId)!;
       const result = sha256(JSON.stringify([
-        'scc', nodeId, selfJson(nodeId), meta.sccEdges, meta.upstream, meta.prefix[idx], meta.suffix[idx + 1],
+        'scc', nodeId, selfJson(nodeId), meta.sharedDigest, meta.prefix[idx], meta.suffix[idx + 1],
       ]));
       nodeCache.set(nodeId, result);
       return result;
@@ -366,9 +376,9 @@ export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (n
 export function executionInputDigest(
   canvas: CanvasDocument,
   nodeId: string,
-  _entities?: ProjectMetadata['entities'],
+  projectAspectRatio?: AspectRatio,
 ): string | undefined {
-  return createExecutionDigestIndex(canvas).digest(nodeId);
+  return createExecutionDigestIndex(canvas, projectAspectRatio).digest(nodeId);
 }
 
 export function tagServerPropagatedStale(
@@ -391,12 +401,12 @@ export function tagServerPropagatedStale(
 export function stampStaleCleanDigests(
   existing: CanvasDocument,
   updated: CanvasDocument,
-  _entities: ProjectMetadata['entities'],
+  projectAspectRatio: AspectRatio | undefined,
   mediaBatches: boolean,
 ): CanvasNode[] {
   const existingById = mediaBatches ? new Map(existing.nodes.map(node => [node.id, node])) : undefined;
-  const existingIndex = mediaBatches ? createExecutionDigestIndex(existing) : undefined;
-  const updatedIndex = mediaBatches ? createExecutionDigestIndex(updated) : undefined;
+  const existingIndex = mediaBatches ? createExecutionDigestIndex(existing, projectAspectRatio) : undefined;
+  const updatedIndex = mediaBatches ? createExecutionDigestIndex(updated, projectAspectRatio) : undefined;
   let changed = false;
   const nodes = updated.nodes.map((node) => {
     const currentDigest = node.data.staleCleanDigest;

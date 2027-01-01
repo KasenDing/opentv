@@ -1264,7 +1264,21 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   const seedZero = node('x', 'sunset'); seedZero.data.seed = 0;
   assert.notEqual(executionInputDigest(doc([], [seedZero]), 'x'), executionInputDigest(doc([], [n0]), 'x'));
   const audioFalse = node('x', 'sunset'); audioFalse.data.generateAudio = false;
-  assert.notEqual(executionInputDigest(doc([], [audioFalse]), 'x'), executionInputDigest(doc([], [n0]), 'x'));
+  assert.equal(executionInputDigest(doc([], [audioFalse]), 'x'), executionInputDigest(doc([], [n0]), 'x'));
+  const audioTrue = node('x', 'sunset'); audioTrue.data.generateAudio = true;
+  assert.notEqual(executionInputDigest(doc([], [audioTrue]), 'x'), executionInputDigest(doc([], [n0]), 'x'));
+  const ratio169 = node('x', 'sunset'); ratio169.data.aspectRatio = '16:9';
+  assert.equal(executionInputDigest(doc([], [ratio169]), 'x', '16:9'), executionInputDigest(doc([], [n0]), 'x', '16:9'));
+  const ratio11 = node('x', 'sunset'); ratio11.data.aspectRatio = '1:1';
+  assert.notEqual(executionInputDigest(doc([], [ratio11]), 'x', '16:9'), executionInputDigest(doc([], [n0]), 'x', '16:9'));
+  const adaptive = node('x', 'sunset'); adaptive.data.aspectRatio = 'adaptive' as CanvasNodeData['aspectRatio'];
+  const auto = node('x', 'sunset'); auto.data.aspectRatio = 'auto';
+  assert.equal(executionInputDigest(doc([], [adaptive]), 'x', '16:9'), executionInputDigest(doc([], [auto]), 'x', '16:9'));
+  const vOmit: CanvasNode = { ...node('v', 'sunset'), type: 'video', data: { ...node('v', 'sunset').data, nodeType: 'video' } };
+  const v169: CanvasNode = { ...vOmit, data: { ...vOmit.data, aspectRatio: '16:9' } };
+  const v11: CanvasNode = { ...vOmit, data: { ...vOmit.data, aspectRatio: '1:1' } };
+  assert.equal(executionInputDigest(doc([], [v169]), 'v', '16:9'), executionInputDigest(doc([], [vOmit]), 'v', '16:9'));
+  assert.notEqual(executionInputDigest(doc([], [v11]), 'v', '16:9'), executionInputDigest(doc([], [vOmit]), 'v', '16:9'));
 
   // SCC edge cases: self-loop, missing node in cycle, cyclic take switch, and DAG call-order invariance.
   const { createExecutionDigestIndex } = await import('../server/workflows/node-status.ts');
@@ -1329,6 +1343,71 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
     const lookupNodes = structuredClone(latest.nodes);
     Object.assign(lookupNodes[0].data, cleared);
     assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, setupMode === 'style-unlock' ? unlocked : undefined)).status, 200);
+    const afterUndo = await read();
+    assert.equal(afterUndo.nodes[0].data.stale, false);
+    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+
+    await runStale(t, f, afterUndo);
+    const finalData = (await read()).nodes[0].data;
+    assert.equal(f.keys().length, 2);
+    assert.equal(finalData.stale, false);
+    assert.equal(finalData.activeTakeIndex, 1);
+    assert.equal(finalData.takeHistory?.length, 2);
+    assert.deepEqual(finalData.outputAssets, originalOutputs);
+  });
+}
+
+for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) {
+  test(`${kind} 2-output batch ${setupMode} Undo restoring default ${kind === 'video' ? 'generateAudio' : 'aspectRatio'} submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 2);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
+      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
+    if (kind === 'image') await f.store.updateProject(projectId, { aspectRatio: '16:9' });
+    const initial = await read();
+    delete initial.nodes[0].data.generateAudio;
+    delete initial.nodes[0].data.aspectRatio;
+    await f.store.updateCanvas(projectId, canvasId, { nodes: initial.nodes });
+
+    const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
+    const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
+    const lock = setupMode === 'style-unlock' ? unlocked : undefined;
+    if (setupMode === 'style-unlock') {
+      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
+      assert.equal((await f.submit()).status, 200);
+      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
+    } else {
+      const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+        method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
+      });
+      assert.equal(overrideRun.status, 200, await overrideRun.text());
+    }
+    assert.equal(f.keys().length, 2);
+    const clean = await read();
+    const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
+    assert.equal(cleanNode.data.activeTakeIndex, 1);
+    assert.equal(cleanNode.data.takeHistory?.length, 2);
+    const originalOutputs = cleanNode.data.takeHistory![1].outputAssets;
+
+    const editedPatch = kind === 'video' ? { generateAudio: true } : { aspectRatio: '1:1' as const };
+    const restoredPatch = kind === 'video' ? { generateAudio: false } : { aspectRatio: '16:9' as const };
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes[0].data, { ...editedPatch, ...warning });
+    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+    const edited = await read();
+    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
+
+    const revertedNodes = structuredClone(edited.nodes);
+    Object.assign(revertedNodes[0].data, restoredPatch);
+    assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
+    const latest = await read();
+    assert.equal(latest.nodes[0].data.stale, true);
+
+    const lookupNodes = structuredClone(latest.nodes);
+    Object.assign(lookupNodes[0].data, cleared);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
     const afterUndo = await read();
     assert.equal(afterUndo.nodes[0].data.stale, false);
     assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);

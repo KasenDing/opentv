@@ -1032,7 +1032,7 @@ export class ProjectStore {
       schemaVersion: PROJECT_SCHEMA_VERSION, id: existing.id, projectId: project.id, updatedAt: now,
     };
     const stamp = patch.nodes !== undefined || patch.edges !== undefined || patch.consistencyLock !== undefined;
-    const nodes = stamp ? stampStaleCleanDigests(existing, candidate, entities ?? project.entities, this.mediaBatches) : candidate.nodes;
+    const nodes = stamp ? stampStaleCleanDigests(existing, candidate, project.aspectRatio, this.mediaBatches) : candidate.nodes;
     const updated: CanvasDocument = attachCanvasRevision(nodes === candidate.nodes ? candidate : { ...candidate, nodes });
     if (patch.edges && !options?.preserveLipsyncConflicts) validateNewLipsyncConnections(updated, existing.edges);
 

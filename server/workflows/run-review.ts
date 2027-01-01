@@ -374,8 +374,8 @@ export async function retainOutdatedWarnings(
   if (!candidates.length) return canvas.nodes;
 
   const project = await store.getProject(projectId);
-  const existingIndex = createExecutionDigestIndex(existing);
-  const nextIndex = createExecutionDigestIndex(canvas);
+  const existingIndex = createExecutionDigestIndex(existing, project.aspectRatio);
+  const nextIndex = createExecutionDigestIndex(canvas, project.aspectRatio);
   const eligible = candidates.filter(({ node, prev }) => {
     if (typeof prev.data.staleCleanDigest !== 'string') return false;
     const prevDigest = existingIndex.digest(node.id);
