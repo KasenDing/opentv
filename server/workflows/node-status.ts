@@ -18,15 +18,22 @@ function canonicalize(value: unknown): unknown {
   return sorted;
 }
 
-function stripKeys(data: CanvasNodeData, extraKeys: readonly string[] = []): Record<string, unknown> {
-  const copy: Record<string, unknown> = { ...data };
-  for (const key of transientExecutionKeys) delete copy[key];
-  delete copy.lastCostUsd;
-  for (const key of extraKeys) delete copy[key];
+const selfInputKeys = [
+  'prompt', 'negativePrompt', 'dialogueText', 'model', 'providerId', 'mode', 'aspectRatio',
+  'resolution', 'outscale', 'videoUpscaleUrl', 'durationSec', 'generateAudio', 'voiceId',
+  'speakerVoice', 'audioTrackKind', 'seed', 'presets', 'inputAssets', 'imageMask', 'imageExpand',
+  'referenceLinks', 'scriptShots',
+] as const;
+const ancestorInputKeys = [...selfInputKeys, 'outputAssets', 'outputText', 'activeTakeIndex'] as const;
+
+function pickKeys(data: CanvasNodeData, keys: readonly string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const key of keys) {
+    const value = data[key];
+    if (value !== undefined) copy[key] = value;
+  }
   return copy;
 }
-
-const selfExcludedKeys = ['takeHistory', 'activeTakeIndex', 'outputAssets', 'outputText'] as const;
 
 export function upstreamAncestors(canvas: CanvasDocument, nodeId: string): Set<string> {
   const visited = new Set<string>([nodeId]);
@@ -59,7 +66,7 @@ export function executionInputDigest(
   for (const id of ancestors) {
     const anc = byId.get(id);
     if (!anc) return undefined;
-    ancestorEntries.push([id, canonicalize(stripKeys(anc.data))]);
+    ancestorEntries.push([id, canonicalize(pickKeys(anc.data, ancestorInputKeys))]);
   }
   const incomingEdges = deps.edges
     .filter(edge => targets.has(edge.target))
@@ -68,9 +75,26 @@ export function executionInputDigest(
   return createHash('sha256').update(JSON.stringify([
     canonicalize(canvas.consistencyLock ?? null),
     incomingEdges,
-    canonicalize(stripKeys(self.data, selfExcludedKeys)),
+    canonicalize(pickKeys(self.data, selfInputKeys)),
     ancestorEntries,
   ])).digest('hex');
+}
+
+export function tagServerPropagatedStale(
+  existingNodes: CanvasNode[],
+  marked: { nodes: CanvasNode[]; staleIds: string[] },
+): CanvasNode[] {
+  if (!marked.staleIds.length) return marked.nodes;
+  const staleIds = new Set(marked.staleIds);
+  const existingById = new Map(existingNodes.map(node => [node.id, node]));
+  let changed = false;
+  const nodes = marked.nodes.map((node) => {
+    if (!staleIds.has(node.id) || (node.type !== 'image' && node.type !== 'video') || !node.data.stale) return node;
+    if (existingById.get(node.id)?.data.stale) return node;
+    changed = true;
+    return { ...node, data: { ...node.data, staleCleanDigest: '' } };
+  });
+  return changed ? nodes : marked.nodes;
 }
 
 export function stampStaleCleanDigests(
@@ -92,12 +116,19 @@ export function stampStaleCleanDigests(
     }
     const prev = existingById!.get(node.id);
     let nextDigest: string | undefined;
-    if (prev && !prev.data.stale && (prev.data.status === 'completed' || prev.data.status === 'error') &&
-        sameMediaSelection(prev.data, node.data)) {
-      nextDigest = executionInputDigest(existing, node.id, entities);
-    } else if (prev && prev.data.stale && sameMediaSelection(prev.data, node.data) &&
-        typeof prev.data.staleCleanDigest === 'string') {
-      nextDigest = prev.data.staleCleanDigest;
+    if (!prev) {
+      if (typeof currentDigest === 'string') nextDigest = currentDigest;
+    } else if (!prev.data.stale && (prev.data.status === 'completed' || prev.data.status === 'error')) {
+      if (currentDigest === '') {
+        nextDigest = '';
+      } else {
+        const prevDigest = executionInputDigest(existing, node.id, entities);
+        const updatedDigest = executionInputDigest(updated, node.id, entities);
+        if (prevDigest && updatedDigest && prevDigest !== updatedDigest) nextDigest = prevDigest;
+      }
+    } else if (prev.data.stale) {
+      if (typeof prev.data.staleCleanDigest === 'string') nextDigest = prev.data.staleCleanDigest;
+      else if (typeof currentDigest === 'string') nextDigest = currentDigest;
     }
     if (nextDigest === currentDigest) return node;
     const data = { ...node.data };

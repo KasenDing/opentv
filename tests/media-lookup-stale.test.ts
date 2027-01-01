@@ -1082,5 +1082,202 @@ for (const kind of ['image', 'video'] as const) {
   });
 }
 
+test('server-propagated downstream warning survives older-client lookup after upstream regeneration', async (t) => {
+  const f = await setup(t, 'video', 1);
+  const [projectId, canvasId, videoId] = f.args;
+  const upstreamId = 'upstream-img';
+  const url = f.url.split('/nodes/')[0];
+  const read = () => f.store.getCanvas(projectId, canvasId);
+  const runNode = async (id: string) => {
+    const res = await f.app.request(`${url}/nodes/${id}/run?wait=1`, { method: 'POST', headers, body: '{}' });
+    assert.equal(res.status, 200, await res.text());
+  };
+
+  const initial = await read();
+  initial.nodes.find((n) => n.id === videoId)!.data.mode = 'image-to-video';
+  initial.nodes.push({
+    id: upstreamId, type: 'image', position: { x: 0, y: 0 },
+    data: {
+      nodeType: 'image', label: 'Upstream', status: 'idle',
+      model: 'opendesign:nano-banana-3', providerId: 'opendesign-account',
+      mode: 'text-to-image', prompt: 'u-v1', batchCount: 1,
+    },
+  });
+  await f.store.updateCanvas(projectId, canvasId, {
+    nodes: initial.nodes, edges: [{ id: 'up-to-vid', source: upstreamId, target: videoId }],
+  });
+  await runNode(upstreamId);
+  await runNode(videoId);
+  assert.equal(f.keys().length, 2);
+
+  // Regenerate upstream image so executor.propagateDownstreamStale marks downstream video stale.
+  const edited = await read();
+  edited.nodes.find((n) => n.id === upstreamId)!.data.prompt = 'u-v2';
+  await f.store.updateCanvas(projectId, canvasId, { nodes: edited.nodes });
+  await runNode(upstreamId);
+  assert.equal(f.keys().length, 3);
+
+  const afterProp = await read();
+  const propagatedVideo = afterProp.nodes.find((n) => n.id === videoId)!;
+  assert.equal(propagatedVideo.data.stale, true);
+  assert.equal(propagatedVideo.data.staleCleanDigest, '');
+  const expectedWarning = {
+    stale: true, staleReason: propagatedVideo.data.staleReason, staleSince: propagatedVideo.data.staleSince,
+  };
+
+  const legacyNodes = structuredClone(afterProp.nodes);
+  Object.assign(legacyNodes.find((n) => n.id === videoId)!.data, cleared);
+  const put = await f.app.request(url, {
+    method: 'PUT', headers,
+    body: JSON.stringify({ expectedRevision: afterProp.revision, nodes: legacyNodes, edges: afterProp.edges }),
+  });
+  assert.equal(put.status, 200, await put.text());
+
+  const reloaded = ((await (await f.app.request(url)).json()) as { canvas: CanvasDocument }).canvas;
+  assert.partialDeepStrictEqual(reloaded.nodes.find((n) => n.id === videoId)!.data, expectedWarning);
+  assert.equal(f.keys().length, 3);
+
+  const { useAppStore } = await loadCanvasStore(t);
+  useAppStore.setState({
+    activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: reloaded },
+    pushToast: () => {},
+    runWorkflow: async (scope: { nodeIds: string[] }) => {
+      const res = await f.app.request(`${url}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify(scope) });
+      assert.equal(res.status, 200, await res.text());
+    },
+  });
+  await useAppStore.getState().runStaleNodes();
+  assert.equal(f.keys().length, 4);
+  assert.equal((await read()).nodes.find((n) => n.id === videoId)!.data.stale, false);
+});
+
+for (const kind of ['image', 'video'] as const) {
+  test(`${kind} legacy Undo after rename and batchCount change alongside prompt edit/revert submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const put = async (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges']) => {
+      const res = await f.app.request(url, {
+        method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges }),
+      });
+      assert.equal(res.status, 200, await res.text());
+      return read();
+    };
+
+    const run = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt', aspectRatio: '1:1' }),
+    });
+    assert.equal(run.status, 200, await run.text());
+    const clean = await read();
+
+    // Save prompt edit together with non-stale metadata (label + batchCount: 2), then revert prompt.
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes[0].data, { prompt: 'edited', label: 'Renamed', batchCount: 2, ...warning });
+    const edited = await put(clean.revision, editedNodes);
+    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
+
+    const revertedNodes = structuredClone(edited.nodes);
+    revertedNodes[0].data.prompt = 'original';
+    const latest = await put(edited.revision, revertedNodes);
+    assert.equal(latest.nodes[0].data.stale, true);
+
+    const undoNodes = structuredClone(clean.nodes);
+    Object.assign(undoNodes[0].data, { label: 'Renamed', batchCount: 2 });
+    const afterUndo = await put(latest.revision, undoNodes);
+    assert.equal(afterUndo.nodes[0].data.stale, false);
+    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+
+    const { useAppStore } = await loadCanvasStore(t);
+    useAppStore.setState({
+      activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: afterUndo },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const res = await f.app.request(`${url}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify(scope) });
+        assert.equal(res.status, 200, await res.text());
+      },
+    });
+    await useAppStore.getState().runStaleNodes();
+    assert.equal(f.keys().length, 1);
+    assert.equal((await read()).nodes[0].data.activeTakeIndex, 0);
+    assert.equal((await read()).nodes[0].data.takeHistory?.length, 1);
+  });
+
+  test(`${kind} pre-upgrade canvas and delete/restore handle missing and preserved staleCleanDigest`, async (t) => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const put = async (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges']) => {
+      const res = await f.app.request(url, {
+        method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges }),
+      });
+      assert.equal(res.status, 200, await res.text());
+      return read();
+    };
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const path = await import('node:path');
+
+    const run = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
+    });
+    assert.equal(run.status, 200, await run.text());
+    const clean = await read();
+
+    // Pre-upgrade canvas: stale node persisted on disk without staleCleanDigest.
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
+    const edited = await put(clean.revision, editedNodes);
+    const revertedNodes = structuredClone(edited.nodes);
+    revertedNodes[0].data.prompt = 'original';
+    const staleSaved = await put(edited.revision, revertedNodes);
+    const project = await f.store.getProject(projectId);
+    const canvasFile = path.join(project.rootDir, project.canvases.find((c) => c.id === canvasId)!.file);
+    const diskDoc = JSON.parse(readFileSync(canvasFile, 'utf8')) as CanvasDocument;
+    delete diskDoc.nodes[0].data.staleCleanDigest;
+    writeFileSync(canvasFile, JSON.stringify(diskDoc), 'utf8');
+
+    const reloadedLegacy = ((await (await f.app.request(url)).json()) as { canvas: CanvasDocument }).canvas;
+    assert.equal(reloadedLegacy.nodes[0].data.staleCleanDigest, undefined);
+    const afterLegacyUndo = await put(reloadedLegacy.revision, clean.nodes);
+    assert.equal(afterLegacyUndo.nodes[0].data.stale, false);
+
+    // Delete and restore WITHOUT staleCleanDigest: conservative Undo clears cleanly.
+    const emptyAfterDel1 = await put(afterLegacyUndo.revision, []);
+    const restoredNoDigest = structuredClone(staleSaved.nodes);
+    delete restoredNoDigest[0].data.staleCleanDigest;
+    const savedNoDigest = await put(emptyAfterDel1.revision, restoredNoDigest);
+    assert.equal(savedNoDigest.nodes[0].data.staleCleanDigest, undefined);
+    const afterNoDigestUndo = await put(savedNoDigest.revision, clean.nodes);
+    assert.equal(afterNoDigestUndo.nodes[0].data.stale, false);
+
+    // Delete and restore WITH staleCleanDigest preserved: lookup stays warned, Undo clears.
+    const emptyAfterDel2 = await put(afterNoDigestUndo.revision, []);
+    const savedWithDigest = await put(emptyAfterDel2.revision, edited.nodes);
+    assert.equal(savedWithDigest.nodes[0].data.staleCleanDigest, edited.nodes[0].data.staleCleanDigest);
+    const lookupNodes = structuredClone(savedWithDigest.nodes);
+    Object.assign(lookupNodes[0].data, cleared);
+    const afterLookup = await put(savedWithDigest.revision, lookupNodes);
+    assert.partialDeepStrictEqual(afterLookup.nodes[0].data, warning);
+    const afterDigestUndo = await put(afterLookup.revision, clean.nodes);
+    assert.equal(afterDigestUndo.nodes[0].data.stale, false);
+    assert.equal(afterDigestUndo.nodes[0].data.staleCleanDigest, undefined);
+
+    const { useAppStore } = await loadCanvasStore(t);
+    useAppStore.setState({
+      activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: afterDigestUndo },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const res = await f.app.request(`${url}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify(scope) });
+        assert.equal(res.status, 200, await res.text());
+      },
+    });
+    await useAppStore.getState().runStaleNodes();
+    assert.equal(f.keys().length, 1);
+    assert.equal((await read()).nodes[0].data.activeTakeIndex, 0);
+    assert.equal((await read()).nodes[0].data.takeHistory?.length, 1);
+  });
+}
+
 
 

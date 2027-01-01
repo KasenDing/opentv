@@ -4,7 +4,7 @@ import { expiredVideoSubmission } from '../../shared/video-order-inputs.ts';
 import { refreshVideoRetry, restoreOrderFailure } from './restore-order-failure.ts';
 import { CanvasTransitionLedger, computeProtectedNodeIds, type CanvasTransitionKind } from './canvas-transitions.ts';
 import { recoveryWarning, nodeFailure, VideoOrderConfirmationError } from './failure-summary.ts';
-import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledIdleStatus, staleErrorUpdates } from './node-status.ts';
+import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledIdleStatus, staleErrorUpdates, tagServerPropagatedStale } from './node-status.ts';
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
 import type { ReferenceReview } from '../../shared/video-references.ts';
@@ -908,7 +908,7 @@ export class WorkflowExecutor {
               );
               markedIds = marked.staleIds;
               return {
-                patch: marked.staleIds.length > 0 ? { nodes: marked.nodes } : {},
+                patch: marked.staleIds.length > 0 ? { nodes: tagServerPropagatedStale(latestCanvas.nodes, marked) } : {},
                 meta: marked.staleIds,
               };
             },

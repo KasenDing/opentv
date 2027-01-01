@@ -2,7 +2,8 @@ import { composePrompt, imageRequestPrompt } from './run-prompt.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { priorState } from '../remake/production-review.ts';
 import { getAllSelectedPresetIds } from '../../shared/node-presets.ts';
-import { executionInputDigest, sameMediaSelection, transientExecutionKeys, upstreamAncestors } from './node-status.ts';
+import { executionInputDigest, sameMediaSelection, tagServerPropagatedStale, transientExecutionKeys, upstreamAncestors } from './node-status.ts';
+export { tagServerPropagatedStale };
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
 import { fluxVideo, type VideoUpscaleReview } from '../../shared/video-upscale.ts';
@@ -374,10 +375,11 @@ export async function retainOutdatedWarnings(
 
   const project = await store.getProject(projectId);
   const eligible = candidates.filter(({ node, prev }) => {
+    if (typeof prev.data.staleCleanDigest !== 'string') return false;
     const prevDigest = executionInputDigest(existing, node.id, project.entities);
     const nextDigest = executionInputDigest(canvas, node.id, project.entities);
     if (!prevDigest || !nextDigest || prevDigest !== nextDigest) return false;
-    return !(typeof prev.data.staleCleanDigest === 'string' && prev.data.staleCleanDigest === nextDigest);
+    return prev.data.staleCleanDigest !== nextDigest;
   });
   if (!eligible.length) return canvas.nodes;
 
