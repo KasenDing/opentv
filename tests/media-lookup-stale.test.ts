@@ -1339,5 +1339,89 @@ for (const kind of ['image', 'video'] as const) for (const retry of [false, true
   });
 }
 
+for (const kind of ['image', 'video'] as const) for (const edgePatch of [{ animated: false }, { label: 'ref' }] as const) {
+  test(`${kind} legacy Undo with edge ${Object.keys(edgePatch)[0]} change submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges: CanvasDocument['edges']) =>
+      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges }) });
+
+    const initial = await read();
+    initial.nodes.push({
+      id: 'src', type: 'text', position: { x: 0, y: 0 },
+      data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'ctx' },
+    });
+    const baseEdge = { id: 'src-to-media', source: 'src', target: nodeId };
+    await f.store.updateCanvas(projectId, canvasId, { nodes: initial.nodes, edges: [baseEdge] });
+
+    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
+    });
+    assert.equal(overrideRun.status, 200, await overrideRun.text());
+    assert.equal(f.keys().length, 1);
+    const clean = await read();
+    const originalTake = clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0];
+
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, { prompt: 'edited', ...warning });
+    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges)).status, 200);
+    const edited = await read();
+    const revertedNodes = structuredClone(edited.nodes);
+    revertedNodes.find((n) => n.id === nodeId)!.data.prompt = clean.nodes.find((n) => n.id === nodeId)!.data.prompt;
+    assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges)).status, 200);
+    const latest = await read();
+
+    // Older client restores clean nodes while changing only edge appearance (animated / label).
+    const styledEdges = [{ ...baseEdge, ...edgePatch }];
+    assert.equal((await sendPut(latest.revision, structuredClone(clean.nodes), styledEdges)).status, 200);
+    const afterUndo = await read();
+    assert.equal(afterUndo.nodes.find((n) => n.id === nodeId)!.data.stale, false);
+    assert.equal(afterUndo.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, undefined);
+
+    const { useAppStore } = await loadCanvasStore(t);
+    useAppStore.setState({
+      activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: afterUndo },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const res = await f.app.request(`${url}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify(scope) });
+        assert.equal(res.status, 200, await res.text());
+      },
+    });
+    await useAppStore.getState().runStaleNodes();
+    const finalNode = (await read()).nodes.find((n) => n.id === nodeId)!.data;
+    assert.equal(f.keys().length, 1);
+    assert.equal(finalNode.stale, false);
+    assert.equal(finalNode.activeTakeIndex, 0);
+    assert.equal(finalNode.takeHistory?.length, 1);
+    assert.deepEqual(finalNode.outputAssets, originalTake.outputAssets);
+  });
+}
+
+test('executionInputDigest ignores edge presentation fields, tracks wiring, and handles diamonds and cycles', async () => {
+  const { executionInputDigest } = await import('../server/workflows/node-status.ts');
+  const node = (id: string, prompt: string) => ({
+    id, type: 'image' as const, position: { x: 0, y: 0 },
+    data: { nodeType: 'image' as const, label: id, status: 'completed' as const, prompt },
+  });
+  const doc = (edges: CanvasDocument['edges'], nodes = [node('a', 'p'), node('b', 'q'), node('c', 'r'), node('d', 's')]): CanvasDocument => ({
+    projectId: 'p', id: 'c', name: 'C', nodes, edges, createdAt: '', updatedAt: '',
+  });
+  const baseEdges = [
+    { id: 'e1', source: 'a', target: 'b' }, { id: 'e2', source: 'a', target: 'c' },
+    { id: 'e3', source: 'b', target: 'd' }, { id: 'e4', source: 'c', target: 'd' },
+  ];
+  const base = executionInputDigest(doc(baseEdges), 'd');
+  assert.ok(base);
+  const styled = baseEdges.map((e) => ({ ...e, id: 'x-' + e.id, animated: false, label: 'disp' }));
+  assert.equal(executionInputDigest(doc(styled), 'd'), base);
+  assert.notEqual(executionInputDigest(doc(baseEdges.map((e) => e.target === 'd' && e.source === 'b' ? { ...e, targetHandle: 'last_frame' } : e)), 'd'), base);
+  assert.notEqual(executionInputDigest(doc(baseEdges.filter((e) => e.source !== 'c')), 'd'), base);
+  const cyclic = doc([...baseEdges, { id: 'loop', source: 'd', target: 'a' }]);
+  assert.ok(executionInputDigest(cyclic, 'd'));
+  assert.equal(executionInputDigest(doc([{ id: 'm', source: 'missing', target: 'd' }]), 'd'), undefined);
+});
+
 
 

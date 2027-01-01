@@ -50,31 +50,149 @@ export function upstreamAncestors(canvas: CanvasDocument, nodeId: string): Set<s
   return visited;
 }
 
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function structuralEdgeJson(edge: CanvasDocument['edges'][number]): string {
+  return JSON.stringify([edge.source, edge.target, edge.sourceHandle ?? null, edge.targetHandle ?? null]);
+}
+
+export function createExecutionDigestIndex(canvas: CanvasDocument): { digest: (nodeId: string) => string | undefined } {
+  let byId: Map<string, CanvasNode> | undefined;
+  let parentsByTarget: Map<string, string[]> | undefined;
+  let incomingByTarget: Map<string, string[]> | undefined;
+  const selfJsonCache = new Map<string, string>();
+  const ancestorJsonCache = new Map<string, string>();
+  const subgraphCache = new Map<string, string | null>();
+  const empty: string[] = [];
+
+  const ensureIndex = () => {
+    if (byId) return;
+    byId = new Map(canvas.nodes.map(node => [node.id, node]));
+    const parentSets = new Map<string, Set<string>>();
+    incomingByTarget = new Map();
+    for (const edge of canvas.edges) {
+      let parents = parentSets.get(edge.target);
+      if (!parents) {
+        parents = new Set();
+        parentSets.set(edge.target, parents);
+      }
+      parents.add(edge.source);
+      let incoming = incomingByTarget.get(edge.target);
+      if (!incoming) {
+        incoming = [];
+        incomingByTarget.set(edge.target, incoming);
+      }
+      incoming.push(structuralEdgeJson(edge));
+    }
+    parentsByTarget = new Map();
+    for (const [target, set] of parentSets) parentsByTarget.set(target, [...set].sort());
+    for (const list of incomingByTarget.values()) list.sort();
+  };
+
+  const selfJson = (id: string): string => {
+    let cached = selfJsonCache.get(id);
+    if (cached === undefined) {
+      cached = JSON.stringify(canonicalize(pickKeys(byId!.get(id)!.data, selfInputKeys)));
+      selfJsonCache.set(id, cached);
+    }
+    return cached;
+  };
+
+  const ancestorJson = (id: string): string => {
+    let cached = ancestorJsonCache.get(id);
+    if (cached === undefined) {
+      cached = JSON.stringify(canonicalize(pickKeys(byId!.get(id)!.data, ancestorInputKeys)));
+      ancestorJsonCache.set(id, cached);
+    }
+    return cached;
+  };
+
+  const bfsFallbackDigest = (nodeId: string): string | undefined => {
+    const ancestors = [...upstreamAncestors(canvas, nodeId)].sort();
+    const targets = new Set<string>([nodeId, ...ancestors]);
+    const ancestorEntries: Array<[string, string]> = [];
+    for (const id of ancestors) {
+      if (!byId!.has(id)) return undefined;
+      ancestorEntries.push([id, ancestorJson(id)]);
+    }
+    const edges: string[] = [];
+    for (const target of targets) {
+      const list = incomingByTarget!.get(target);
+      if (list) for (const edge of list) edges.push(edge);
+    }
+    edges.sort();
+    return sha256(JSON.stringify(['cycle', selfJson(nodeId), edges, ancestorEntries]));
+  };
+
+  const computeSubgraph = (startId: string, rootId: string): string | null | 'cycle' => {
+    if (subgraphCache.has(startId)) return subgraphCache.get(startId)!;
+    const active = new Set<string>([rootId]);
+    const stack: Array<{ id: string; expanded: boolean }> = [{ id: startId, expanded: false }];
+    while (stack.length > 0) {
+      const item = stack.pop()!;
+      const { id } = item;
+      if (item.expanded) {
+        active.delete(id);
+        const parents = parentsByTarget!.get(id) ?? empty;
+        const parentEntries: Array<[string, string]> = [];
+        let missing = false;
+        for (const p of parents) {
+          const pd = subgraphCache.get(p);
+          if (pd === null || pd === undefined) {
+            missing = true;
+            break;
+          }
+          parentEntries.push([p, pd]);
+        }
+        subgraphCache.set(id, missing ? null : sha256(JSON.stringify([
+          id, ancestorJson(id), incomingByTarget!.get(id) ?? empty, parentEntries,
+        ])));
+        continue;
+      }
+      if (subgraphCache.has(id)) continue;
+      if (active.has(id)) return 'cycle';
+      if (!byId!.has(id)) {
+        subgraphCache.set(id, null);
+        continue;
+      }
+      active.add(id);
+      stack.push({ id, expanded: true });
+      const parents = parentsByTarget!.get(id) ?? empty;
+      for (const p of parents) {
+        if (active.has(p)) return 'cycle';
+        if (!subgraphCache.has(p)) stack.push({ id: p, expanded: false });
+      }
+    }
+    return subgraphCache.get(startId) ?? null;
+  };
+
+  return {
+    digest(nodeId: string): string | undefined {
+      ensureIndex();
+      if (!byId!.has(nodeId)) return undefined;
+      const parents = parentsByTarget!.get(nodeId) ?? empty;
+      const parentEntries: Array<[string, string]> = [];
+      for (const p of parents) {
+        const pd = computeSubgraph(p, nodeId);
+        if (pd === 'cycle') return bfsFallbackDigest(nodeId);
+        if (pd === null) return undefined;
+        parentEntries.push([p, pd]);
+      }
+      return sha256(JSON.stringify([
+        selfJson(nodeId), incomingByTarget!.get(nodeId) ?? empty, parentEntries,
+      ]));
+    },
+  };
+}
+
 export function executionInputDigest(
   canvas: CanvasDocument,
   nodeId: string,
   _entities?: ProjectMetadata['entities'],
 ): string | undefined {
-  const ancestors = [...upstreamAncestors(canvas, nodeId)].sort();
-  const targets = new Set<string>([nodeId, ...ancestors]);
-  const byId = new Map(canvas.nodes.map(node => [node.id, node]));
-  const self = byId.get(nodeId);
-  if (!self) return undefined;
-  const ancestorEntries: Array<[string, unknown]> = [];
-  for (const id of ancestors) {
-    const anc = byId.get(id);
-    if (!anc) return undefined;
-    ancestorEntries.push([id, canonicalize(pickKeys(anc.data, ancestorInputKeys))]);
-  }
-  const incomingEdges = canvas.edges
-    .filter(edge => targets.has(edge.target))
-    .map(edge => JSON.stringify(canonicalize(edge)))
-    .sort();
-  return createHash('sha256').update(JSON.stringify([
-    incomingEdges,
-    canonicalize(pickKeys(self.data, selfInputKeys)),
-    ancestorEntries,
-  ])).digest('hex');
+  return createExecutionDigestIndex(canvas).digest(nodeId);
 }
 
 export function tagServerPropagatedStale(
@@ -97,10 +215,12 @@ export function tagServerPropagatedStale(
 export function stampStaleCleanDigests(
   existing: CanvasDocument,
   updated: CanvasDocument,
-  entities: ProjectMetadata['entities'],
+  _entities: ProjectMetadata['entities'],
   mediaBatches: boolean,
 ): CanvasNode[] {
   const existingById = mediaBatches ? new Map(existing.nodes.map(node => [node.id, node])) : undefined;
+  const existingIndex = mediaBatches ? createExecutionDigestIndex(existing) : undefined;
+  const updatedIndex = mediaBatches ? createExecutionDigestIndex(updated) : undefined;
   let changed = false;
   const nodes = updated.nodes.map((node) => {
     const currentDigest = node.data.staleCleanDigest;
@@ -119,8 +239,8 @@ export function stampStaleCleanDigests(
       if (currentDigest === '') {
         nextDigest = '';
       } else {
-        const prevDigest = executionInputDigest(existing, node.id, entities);
-        const updatedDigest = executionInputDigest(updated, node.id, entities);
+        const prevDigest = existingIndex!.digest(node.id);
+        const updatedDigest = updatedIndex!.digest(node.id);
         if (prevDigest && updatedDigest && prevDigest !== updatedDigest) nextDigest = prevDigest;
       }
     } else if (prev.data.stale) {

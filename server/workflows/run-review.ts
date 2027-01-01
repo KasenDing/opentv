@@ -2,7 +2,7 @@ import { composePrompt, imageRequestPrompt } from './run-prompt.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { priorState } from '../remake/production-review.ts';
 import { getAllSelectedPresetIds } from '../../shared/node-presets.ts';
-import { executionInputDigest, sameMediaSelection, tagServerPropagatedStale, transientExecutionKeys, upstreamAncestors } from './node-status.ts';
+import { createExecutionDigestIndex, sameMediaSelection, tagServerPropagatedStale, transientExecutionKeys, upstreamAncestors } from './node-status.ts';
 export { tagServerPropagatedStale };
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
@@ -374,10 +374,12 @@ export async function retainOutdatedWarnings(
   if (!candidates.length) return canvas.nodes;
 
   const project = await store.getProject(projectId);
+  const existingIndex = createExecutionDigestIndex(existing);
+  const nextIndex = createExecutionDigestIndex(canvas);
   const eligible = candidates.filter(({ node, prev }) => {
     if (typeof prev.data.staleCleanDigest !== 'string') return false;
-    const prevDigest = executionInputDigest(existing, node.id, project.entities);
-    const nextDigest = executionInputDigest(canvas, node.id, project.entities);
+    const prevDigest = existingIndex.digest(node.id);
+    const nextDigest = nextIndex.digest(node.id);
     if (!prevDigest || !nextDigest || prevDigest !== nextDigest) return false;
     return prev.data.staleCleanDigest !== nextDigest;
   });
