@@ -23,18 +23,23 @@ export function hasMediaExtension(filename: string) {
   return mediaExtensions.has(/\.[^.\\/]+$/.exec(filename.toLowerCase())?.[0] ?? '');
 }
 
+// Legacy text rules from before Windows-1252, cursor CSI, and embedded NUL handling.
+const legacyTerminalStyle = /(?:\x1b\[|\x9b)[\d;:]*(?:[mK]|$)|\x1b$/g;
+const legacyLatin1Text = /^[\t\n\f\r -~\xa0-\xff]*\0*$/;
+
 // Terminal control sequences use ESC [ or a single CSI byte. The sample may end mid-sequence.
 const terminalStyle = /(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|\x1b$/g;
 
 // Printable Windows-1252 bytes exclude C0 controls (except \0 and whitespace) and the five undefined C1 bytes.
 const windows1252Text = /^[\0\t\n\f\r -~\x80\x82-\x8c\x8e\x91-\x9c\x9e-\xff]*$/;
 
-function isTextSample(sample: Buffer, encoding: 'utf-8' | 'utf-16le') {
+function isTextSample(sample: Buffer, encoding: 'utf-8' | 'utf-16le', legacy = false) {
+  const style = legacy ? legacyTerminalStyle : terminalStyle;
   try {
     // The last character may straddle the sample boundary. A literal U+FFFD
     // is valid text, so distinguish it from a decoding error.
     const text = new TextDecoder(encoding, { fatal: true }).decode(sample, { stream: true });
-    const plain = text.replace(terminalStyle, '').replace(/\0+/g, '');
+    const plain = text.replace(style, '').replace(legacy ? /\0+$/ : /\0+/g, '');
     if (encoding === 'utf-16le' && /[\ufffe\uffff]/.test(plain)) return false;
     return !/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(plain);
   } catch (error) {
@@ -42,7 +47,8 @@ function isTextSample(sample: Buffer, encoding: 'utf-8' | 'utf-16le') {
     if (encoding !== 'utf-8') return false;
     // A Windows-1252 or Latin-1 diagnostic can contain smart punctuation, accents,
     // embedded NULs, and single-byte terminal controls.
-    return windows1252Text.test(sample.toString('latin1').replace(terminalStyle, ''));
+    const latin = sample.toString('latin1').replace(style, '');
+    return (legacy ? legacyLatin1Text : windows1252Text).test(latin);
   }
 }
 
@@ -87,6 +93,9 @@ function isTransportStream(buffer: Buffer, size: 188 | 192) {
   }
   // Repeated error text can put ASCII 'G' (or UTF-16LE 'G\0') at every sync position.
   const sample = buffer.subarray(0, packets * size);
+  // Preserve existing text rejections before applying the adaptation-stuffing exception,
+  // so diagnostics that merely resemble an adaptation field stay rejected.
+  if ((utf16 && isTextSample(sample, 'utf-16le', true)) || isTextSample(sample, 'utf-8', true)) return false;
   if (hasAdaptationStuffing(sample, size)) return true;
   return !(utf16 && isTextSample(sample, 'utf-16le')) && !isTextSample(sample, 'utf-8');
 }
