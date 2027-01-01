@@ -550,3 +550,104 @@ test('connected earlier-take selection survives older-client settled lookup and 
   assert.equal(finalCanvas.nodes.find((n) => n.id === videoId)!.data.stale, false);
 });
 
+for (const kind of ['image', 'video'] as const) {
+  for (const variant of ['normal', 'no-fingerprint', 'conflict-retry'] as const) {
+    test(`${kind} legacy Undo after edit, revert to newer take B, and save (${variant}) preserves take 0 and submits 0 requests`, async (t) => {
+      const f = await setup(t, kind, 1);
+      const [projectId, canvasId, nodeId] = f.args;
+      const url = f.url.split('/nodes/')[0];
+      const read = () => f.store.getCanvas(projectId, canvasId);
+
+      // Generate take 0 ('alpha') and take 1 ('beta').
+      const initial = await read();
+      initial.nodes[0].data.prompt = 'alpha';
+      await f.store.updateCanvas(projectId, canvasId, { nodes: initial.nodes });
+      assert.equal((await f.submit()).status, 200);
+
+      const afterFirst = await read();
+      afterFirst.nodes[0].data.prompt = 'beta';
+      await f.store.updateCanvas(projectId, canvasId, { nodes: afterFirst.nodes });
+      assert.equal((await f.submit()).status, 200);
+      assert.equal(f.keys().length, 2);
+
+      // Select historical take 0 while prompt remains 'beta' (matching newer take 1).
+      const afterSecond = await read();
+      const media = afterSecond.nodes.find((n) => n.id === nodeId)!;
+      assert.equal(media.data.takeHistory?.length, 2);
+      if (variant === 'no-fingerprint') {
+        for (const take of media.data.takeHistory!) delete take.inputFingerprint;
+      }
+      media.data.activeTakeIndex = 0;
+      media.data.outputAssets = media.data.takeHistory![0].outputAssets;
+      media.data.stale = false;
+      media.data.staleReason = undefined;
+      media.data.staleSince = undefined;
+      await f.store.updateCanvas(projectId, canvasId, { nodes: afterSecond.nodes });
+      const clean = await read();
+
+      // Edit prompt to 'gamma' and revert back to 'beta' while keeping stale warning, then save.
+      const revertedNodes = structuredClone(clean.nodes);
+      Object.assign(revertedNodes.find((n) => n.id === nodeId)!.data, {
+        prompt: 'beta',
+        ...warning,
+      });
+      const saveReverted = await f.app.request(url, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ expectedRevision: clean.revision, nodes: revertedNodes, edges: clean.edges }),
+      });
+      assert.equal(saveReverted.status, 200, await saveReverted.text());
+      const latest = await read();
+      assert.equal(latest.nodes.find((n) => n.id === nodeId)!.data.stale, true);
+
+      // Older client restores clean snapshot without historyRestore (with a 409 retry in the conflict variant).
+      if (variant === 'conflict-retry') {
+        const conflictPut = await f.app.request(url, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({ expectedRevision: clean.revision, nodes: clean.nodes, edges: clean.edges }),
+        });
+        assert.equal(conflictPut.status, 409);
+      }
+      const undoPut = await f.app.request(url, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }),
+      });
+      assert.equal(undoPut.status, 200, await undoPut.text());
+
+      const afterUndo = await read();
+      const undoneMedia = afterUndo.nodes.find((n) => n.id === nodeId)!;
+      assert.equal(undoneMedia.data.stale, false);
+      assert.equal(undoneMedia.data.activeTakeIndex, 0);
+      assert.equal(undoneMedia.data.takeHistory?.length, 2);
+
+      // Run Stale Nodes submits zero new requests and keeps take 0 selected.
+      const { useAppStore } = await loadCanvasStore(t);
+      const key = `${projectId}:${canvasId}`;
+      useAppStore.setState({
+        activeProjectId: projectId,
+        activeCanvasId: canvasId,
+        canvases: { [key]: afterUndo },
+        pushToast: () => {},
+        runWorkflow: async (scope: { nodeIds: string[] }) => {
+          const result = await f.app.request(`${url}/run?wait=1`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(scope),
+          });
+          assert.equal(result.status, 200, await result.text());
+        },
+      });
+      await useAppStore.getState().runStaleNodes();
+
+      const finalMedia = (await read()).nodes.find((n) => n.id === nodeId)!;
+      assert.equal(f.keys().length, 2);
+      assert.equal(finalMedia.data.activeTakeIndex, 0);
+      assert.equal(finalMedia.data.takeHistory?.length, 2);
+      assert.deepEqual(finalMedia.data.outputAssets, clean.nodes[0].data.takeHistory![0].outputAssets);
+    });
+  }
+}
+
+

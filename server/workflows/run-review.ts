@@ -306,11 +306,13 @@ async function isProvenOutdated(
   canvas: CanvasDocument,
   node: CanvasNode,
   take: NodeTake,
+  newerTakes: readonly NodeTake[] = [],
 ): Promise<boolean> {
   const { data } = node;
   const currentRatio = explicitAspectRatio(data.aspectRatio);
   const takeRatio = explicitAspectRatio(take.aspectRatio);
-  if (currentRatio && takeRatio && currentRatio !== takeRatio) {
+  if (currentRatio && takeRatio && currentRatio !== takeRatio &&
+      !newerTakes.some(newer => explicitAspectRatio(newer.aspectRatio) === currentRatio)) {
     return true;
   }
   const hasLock = Boolean(canvas.consistencyLock?.locked);
@@ -319,15 +321,26 @@ async function isProvenOutdated(
       typeof take.prompt === 'string' && take.prompt.trim().length > 0) {
     const parts = upstreamTextParts(executionEntries(canvas, node), undefined, node.type, canvas);
     const expectedPrompt = await composePrompt(store, project, canvas, node, parts);
-    if (expectedPrompt !== take.prompt.trim()) return true;
+    if (expectedPrompt !== take.prompt.trim() &&
+        !newerTakes.some(newer => typeof newer.prompt === 'string' && newer.prompt.trim() === expectedPrompt)) {
+      return true;
+    }
   }
   if (node.type === 'video' && !hasLock) {
     const order = project.videoOrders?.findLast(
       item => item.canvasId === canvas.id && item.nodeId === node.id && item.take?.id === take.id && item.imageInputs,
     );
-    if (order?.imageInputs && order.imageInputs.key !== '[]' &&
-        imageInputKey(canvas, node, isVideoEditOrder(order) ? undefined : project.entities) !== order.imageInputs.key) {
-      return true;
+    if (order?.imageInputs && order.imageInputs.key !== '[]') {
+      const currentKey = imageInputKey(canvas, node, isVideoEditOrder(order) ? undefined : project.entities);
+      if (currentKey !== order.imageInputs.key) {
+        const matchesNewer = newerTakes.some(newer => {
+          const newerOrder = project.videoOrders?.findLast(
+            item => item.canvasId === canvas.id && item.nodeId === node.id && item.take?.id === newer.id && item.imageInputs,
+          );
+          return newerOrder?.imageInputs?.key === currentKey;
+        });
+        if (!matchesNewer) return true;
+      }
     }
   }
   return false;
@@ -428,33 +441,71 @@ export async function retainOutdatedWarnings(
 ): Promise<CanvasNode[]> {
   if (!store.mediaBatches || historyRestore) return canvas.nodes;
   const existingById = new Map(existing.nodes.map(node => [node.id, node]));
-  const candidates: Array<{ index: number; node: CanvasNode; prev: CanvasNode; take: NodeTake }> = [];
+  const candidates: Array<{
+    index: number; node: CanvasNode; prev: CanvasNode; take: NodeTake; newerTakes: NodeTake[];
+  }> = [];
   for (const [index, node] of canvas.nodes.entries()) {
     if (node.data.stale || !['image', 'video'].includes(node.type)) continue;
     const prev = existingById.get(node.id);
     if (!prev?.data.stale || (prev.data.status !== 'completed' && prev.data.status !== 'error')) continue;
     if (!sameMediaSelection(prev.data, node.data)) continue;
-    const take = prev.data.takeHistory?.at(prev.data.activeTakeIndex ?? -1);
-    if (take) candidates.push({ index, node, prev, take });
+    const history = prev.data.takeHistory ?? [];
+    const rawIndex = prev.data.activeTakeIndex ?? -1;
+    const activeIndex = rawIndex < 0 ? history.length + rawIndex : rawIndex;
+    const take = history.at(rawIndex);
+    const newerTakes = activeIndex >= 0 && activeIndex < history.length - 1 ? history.slice(activeIndex + 1) : [];
+    if (take) candidates.push({ index, node, prev, take, newerTakes });
   }
   if (!candidates.length) return canvas.nodes;
 
   const project = await store.getProject(projectId);
+  const eligible = candidates.filter(({ node }) => sameExecutionInputs(existing, canvas, node.id, project.entities));
+  if (!eligible.length) return canvas.nodes;
+
+  const retainNode = (node: CanvasNode, prev: CanvasNode): CanvasNode => ({
+    ...node,
+    data: {
+      ...node.data,
+      stale: true,
+      staleReason: prev.data.staleReason,
+      staleSince: prev.data.staleSince,
+    },
+  });
+
   let changed = false;
   const nodes = [...canvas.nodes];
-  for (const { index, node, prev, take } of candidates) {
-    if (!sameExecutionInputs(existing, canvas, node.id, project.entities)) continue;
-    if (!await isProvenOutdated(store, project, canvas, node, take)) continue;
-    nodes[index] = {
-      ...node,
-      data: {
-        ...node.data,
-        stale: true,
-        staleReason: prev.data.staleReason,
-        staleSince: prev.data.staleSince,
-      },
-    };
-    changed = true;
+  const remaining: typeof eligible = [];
+  for (const candidate of eligible) {
+    if (await isProvenOutdated(store, project, canvas, candidate.node, candidate.take, candidate.newerTakes)) {
+      nodes[candidate.index] = retainNode(candidate.node, candidate.prev);
+      changed = true;
+    } else {
+      remaining.push(candidate);
+    }
+  }
+  if (remaining.length) {
+    const deps = withReferenceDependencies(canvas, project.entities);
+    const byId = new Map(nodes.map(node => [node.id, node]));
+    let propagated = true;
+    while (propagated && remaining.length) {
+      propagated = false;
+      for (let i = remaining.length - 1; i >= 0; i--) {
+        const { index, node, prev } = remaining[i];
+        let staleAncestor = false;
+        for (const ancId of upstreamAncestors(deps, node.id)) {
+          if (byId.get(ancId)?.data.stale) {
+            staleAncestor = true;
+            break;
+          }
+        }
+        if (!staleAncestor) continue;
+        nodes[index] = retainNode(node, prev);
+        byId.set(node.id, nodes[index]);
+        remaining.splice(i, 1);
+        changed = true;
+        propagated = true;
+      }
+    }
   }
   return changed ? nodes : canvas.nodes;
 }
