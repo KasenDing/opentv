@@ -1110,7 +1110,7 @@ export async function createServer(
         body,
         body.nodes !== undefined ? executor.mergeClientCanvasNodes(existing, body.nodes, body.historyRestore === true) : undefined,
         id => canReadProject(c, id),
-        providers,
+        providers, body.historyRestore === true,
       ),
       { expectedRevision, preserveLipsyncConflicts: body.preserveLipsyncConflicts === true },
     );

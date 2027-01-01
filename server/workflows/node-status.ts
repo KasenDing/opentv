@@ -5,7 +5,7 @@ export const transientExecutionKeys = new Set([
   'stale', 'staleReason', 'staleSince',
 ]);
 
-function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) {
+export function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) {
   const selected = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
   const outputs = previous.outputAssets ?? [];
   return selected && previous.lastJobId === incoming.lastJobId &&
