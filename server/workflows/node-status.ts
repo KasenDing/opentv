@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { getOrderedIncomingEntries, normalizeImageMode, resolveCanvasVideoMode, upstreamTextParts } from '../../shared/node-validation.ts';
+import { imageInputKey } from '../../shared/rejected-image.ts';
 import type { AspectRatio, CanvasDocument, CanvasNode, CanvasNodeData, NodeStatus, WorkflowJob } from '../../shared/types.ts';
 
 export const transientExecutionKeys = new Set([
@@ -87,32 +88,6 @@ function pickKeys(
   if (node.type === 'image') copy.aspectRatio = imageAspectRatio(ratio, projectAspectRatio);
   else if (node.type === 'video') copy.aspectRatio = ratio ?? projectAspectRatio ?? '9:16';
   if (resolvedMode !== undefined) copy.mode = resolvedMode;
-  return copy;
-}
-
-function pickEvidenceFields(
-  node: CanvasNode,
-  kind: 'image-self' | 'image-anc',
-  resolvedMode?: string,
-): Record<string, unknown> {
-  const { data } = node;
-  const copy: Record<string, unknown> = {};
-  if (kind === 'image-self') {
-    for (const key of ['inputAssets', 'referenceLinks'] as const) {
-      const val = data[key];
-      if (Array.isArray(val) && val.length > 0) copy[key] = val;
-    }
-    if (data.imageMask !== undefined && data.imageMask !== null) copy.imageMask = data.imageMask;
-    if (data.imageExpand !== undefined && data.imageExpand !== null) copy.imageExpand = data.imageExpand;
-    if (node.type === 'video' && resolvedMode !== undefined) copy.mode = resolvedMode;
-  } else {
-    for (const key of ['outputAssets', 'inputAssets'] as const) {
-      const val = data[key];
-      if (Array.isArray(val) && val.length > 0) copy[key] = val;
-    }
-    if (data.stage3d !== undefined && data.stage3d !== null) copy.stage3d = data.stage3d;
-    if (data.activeTakeIndex !== undefined && data.activeTakeIndex !== null) copy.activeTakeIndex = data.activeTakeIndex;
-  }
   return copy;
 }
 
@@ -239,6 +214,20 @@ export function createExecutionDigestIndex(
           if (gp && !seenNodes.has(gp.id)) { seenNodes.add(gp.id); nodes.push(gp); }
         }
       }
+    }
+    nodes.sort((a, b) => nodeOrder!.get(a.id)! - nodeOrder!.get(b.id)!);
+    return { ...canvas, nodes, edges };
+  };
+
+  const localImageCanvas = (node: CanvasNode): CanvasDocument => {
+    const edges: CanvasDocument['edges'] = [];
+    const nodes: CanvasNode[] = [node];
+    const seenNodes = new Set<string>([node.id]);
+    for (const edge of incomingEdgeObjsByTarget!.get(node.id) ?? emptyEdges) {
+      const src = byId!.get(edge.source);
+      if (!src || src.type === 'text' || src.type === 'script' || src.type === 'director') continue;
+      edges.push(edge);
+      if (!seenNodes.has(src.id)) { seenNodes.add(src.id); nodes.push(src); }
     }
     nodes.sort((a, b) => nodeOrder!.get(a.id)! - nodeOrder!.get(b.id)!);
     return { ...canvas, nodes, edges };
@@ -461,11 +450,7 @@ export function createExecutionDigestIndex(
   };
   const selfJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickKeys(n, selfInputKeys, projectAspectRatio, resolvedMode(n)))));
   const ancJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickKeys(n, ancestorInputKeys, projectAspectRatio, resolvedMode(n)))));
-  const imageSelfJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'image-self', resolvedMode(n)))));
-  const imageAncJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'image-anc'))));
-
   const fullDigest = makeGraphDigest(selfJson, ancJson, () => parentsByTarget!, () => incomingByTarget!);
-  const imageDigest = makeGraphDigest(imageSelfJson, imageAncJson, () => parentsByTarget!, () => incomingByTarget!);
 
   return {
     digest: fullDigest,
@@ -485,8 +470,7 @@ export function createExecutionDigestIndex(
         .filter((p): p is string => Boolean(p && p.length > 0))
         .join('\n\n');
       const prompt = sha256(JSON.stringify(canonicalize([joinedPrompt, normalizePresets(node.data.presets) ?? null])));
-      const image = node.type === 'video' ? imageDigest(nodeId) : '';
-      if (image === undefined) return undefined;
+      const image = node.type === 'video' ? sha256(imageInputKey(localImageCanvas(node), node)) : '';
       return { full, aspect: sha256(resolvedRatio), prompt, image };
     },
   };

@@ -1275,13 +1275,19 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   const sbEdges = [{ id: 'e1', source: 't1', target: 'sb' }, { id: 'e2', source: 'sb', target: 'x' }];
   const sbBase = createExecutionDigestIndex(doc(sbEdges, [t1, sb, n0])).evidence('x')!;
   assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(sbBase), createExecutionDigestIndex(doc(sbEdges, [t1Edited, sb, n0])).evidence('x')!)?.prompt, true);
-  const imgSrc = node('img', 'pic');
+  const imgA = { id: 'a', kind: 'image' as const, name: 'a.png', relativePath: 'assets/a.png', createdAt: '' };
+  const imgSrc: CanvasNode = { ...node('img', 'pic'), data: { ...node('img', 'pic').data, outputAssets: [imgA] } };
+  const imgSrcB: CanvasNode = { ...imgSrc, data: { ...imgSrc.data, outputAssets: [{ ...imgA, id: 'b', relativePath: 'assets/b.png' }] } };
   const vConnEdges = [{ id: 'iv', source: 'img', target: 'v' }];
   const vConnBase = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } }])).evidence('v')!;
   const vConnT2v = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, { ...vOmit, data: { ...vOmit.data, mode: 'text-to-video' } }])).evidence('v')!;
   const vConnImplicit = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, vOmit])).evidence('v')!;
+  const vConnWithText = createExecutionDigestIndex(doc([...vConnEdges, { id: 'tv', source: 't1', target: 'v' }], [imgSrc, t1, { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } }])).evidence('v')!;
+  const vConnImgB = createExecutionDigestIndex(doc(vConnEdges, [imgSrcB, { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } }])).evidence('v')!;
   assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnImplicit), null);
   assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnT2v)?.imageInputs, true);
+  assert.equal(vConnWithText.image, vConnBase.image);
+  assert.notEqual(vConnImgB.image, vConnBase.image);
   // Prompt evidence follows canvas.nodes order for images and compares final joined '\n\n' text.
   const tA = { ...t1, id: 'tA', data: { ...t1.data, prompt: 'A' } };
   const tB = { ...t1, id: 'tB', data: { ...t1.data, prompt: 'B' } };
@@ -1346,19 +1352,12 @@ async function setupBatch2(
 }
 
 async function assertBatchUnchanged(
-  t: TestContext,
-  f: Awaited<ReturnType<typeof setup>>,
-  nodeId: string,
-  read: () => Promise<CanvasDocument>,
-  afterLookup: CanvasDocument,
-  originalOutputs: CanvasNodeData['outputAssets'],
+  t: TestContext, f: Awaited<ReturnType<typeof setup>>, nodeId: string,
+  read: () => Promise<CanvasDocument>, afterLookup: CanvasDocument, originalOutputs: CanvasNodeData['outputAssets'],
 ) {
-  await runStale(t, f, afterLookup);
-  const finalData = (await read()).nodes.find((n) => n.id === nodeId)!.data;
-  assert.equal(f.keys().length, 2);
-  assert.equal(finalData.stale, false);
-  assert.equal(finalData.activeTakeIndex, 1);
-  assert.equal(finalData.takeHistory?.length, 2);
+  await runStale(t, f, afterLookup); const finalData = (await read()).nodes.find((n) => n.id === nodeId)!.data;
+  assert.equal(f.keys().length, 2); assert.equal(finalData.stale, false);
+  assert.equal(finalData.activeTakeIndex, 1); assert.equal(finalData.takeHistory?.length, 2);
   assert.deepEqual(finalData.outputAssets, originalOutputs);
 }
 
@@ -1372,8 +1371,7 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
       const editedNodes = structuredClone(clean.nodes); Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
       assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
       const edited = await read(); assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
-      const revertedNodes = structuredClone(edited.nodes);
-      Object.assign(revertedNodes[0].data, equiv === 'whitespace' ? { prompt: '  original  ' } : { prompt: 'original', negativePrompt: '' });
+      const revertedNodes = structuredClone(edited.nodes); Object.assign(revertedNodes[0].data, equiv === 'whitespace' ? { prompt: '  original  ' } : { prompt: 'original', negativePrompt: '' });
       assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
       const latest = await read(); assert.equal(latest.nodes[0].data.stale, true);
       const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes[0].data, cleared);
@@ -1385,16 +1383,13 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
   test(`${kind} 2-output batch ${setupMode} Undo restoring default ${kind === 'video' ? 'generateAudio' : 'aspectRatio'} submits 0 requests`, async (t) => {
     const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
       if (kind === 'image') await fx.store.updateProject(fx.args[0], { aspectRatio: '16:9' });
-      const initial = await fx.store.getCanvas(fx.args[0], fx.args[1]);
-      delete initial.nodes[0].data.generateAudio; delete initial.nodes[0].data.aspectRatio;
+      const initial = await fx.store.getCanvas(fx.args[0], fx.args[1]); delete initial.nodes[0].data.generateAudio; delete initial.nodes[0].data.aspectRatio;
       await fx.store.updateCanvas(fx.args[0], fx.args[1], { nodes: initial.nodes });
     });
-    const editedNodes = structuredClone(clean.nodes);
-    Object.assign(editedNodes[0].data, { ...(kind === 'video' ? { generateAudio: true } : { aspectRatio: '1:1' as const }), ...warning });
+    const editedNodes = structuredClone(clean.nodes); Object.assign(editedNodes[0].data, { ...(kind === 'video' ? { generateAudio: true } : { aspectRatio: '1:1' as const }), ...warning });
     assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
     const edited = await read(); assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
-    const revertedNodes = structuredClone(edited.nodes);
-    Object.assign(revertedNodes[0].data, kind === 'video' ? { generateAudio: false } : { aspectRatio: '16:9' as const });
+    const revertedNodes = structuredClone(edited.nodes); Object.assign(revertedNodes[0].data, kind === 'video' ? { generateAudio: false } : { aspectRatio: '16:9' as const });
     assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
     const latest = await read(); assert.equal(latest.nodes[0].data.stale, true);
     const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes[0].data, cleared);
@@ -1406,9 +1401,7 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
     test(`${kind} 2-output batch ${setupMode} ${change} with existing prompt mismatch submits 0 requests`, async (t) => {
       const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
       const editedNodes = structuredClone(clean.nodes);
-      if (change === 'seed') Object.assign(editedNodes[0].data, { seed: 42, ...warning });
-      else if (change === 'negativePrompt') Object.assign(editedNodes[0].data, { negativePrompt: 'blurry', ...warning });
-      else { delete editedNodes[0].data.mode; Object.assign(editedNodes[0].data, warning); }
+      if (change === 'seed') Object.assign(editedNodes[0].data, { seed: 42, ...warning }); else if (change === 'negativePrompt') Object.assign(editedNodes[0].data, { negativePrompt: 'blurry', ...warning }); else { delete editedNodes[0].data.mode; Object.assign(editedNodes[0].data, warning); }
       assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
       const latest = await read(); const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes[0].data, cleared);
       assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
@@ -1423,9 +1416,7 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
         const init = await fx.store.getCanvas(fx.args[0], fx.args[1]);
         const t2 = { ...mkText('t2', 'inner-v1', 100), data: { ...mkText('t2', 'inner-v1', 100).data, outputText: 'shown-v1' } };
         init.nodes.push(mkText('t1', 'outer-v1', 0), t2);
-        await fx.store.updateCanvas(fx.args[0], fx.args[1], {
-          nodes: init.nodes, edges: [{ id: 'e1', source: 't1', target: 't2' }, { id: 'e2', source: 't2', target: fx.args[2] }],
-        });
+        await fx.store.updateCanvas(fx.args[0], fx.args[1], { nodes: init.nodes, edges: [{ id: 'e1', source: 't1', target: 't2' }, { id: 'e2', source: 't2', target: fx.args[2] }] });
       });
       const editedNodes = structuredClone(clean.nodes);
       if (editKind === 'indirect-text') editedNodes.find((n) => n.id === 't1')!.data.prompt = 'outer-v2';
@@ -1466,6 +1457,38 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
       else { assert.equal(nodeData.stale, false); assert.equal(nodeData.staleCleanDigest, undefined); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
     });
   }
+}
+
+for (const edit of ['combine', 'copy', 'blank', 'change-image'] as const) {
+  test(`reference-to-video 2-output batch after character unlock (${edit}) handles stale accurately`, async (t) => {
+    const { mkdirSync, writeFileSync } = await import('node:fs'); const path = await import('node:path');
+    const { VALID_PNG_BUFFER } = await import('./fixtures/media.ts');
+    const f = await setup(t, 'video', 2); const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0]; const read = () => f.store.getCanvas(projectId, canvasId);
+    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges: CanvasDocument['edges'], consistencyLock: CanvasDocument['consistencyLock']) =>
+      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, consistencyLock }) });
+    mkdirSync(path.join(f.project.rootDir, 'assets'), { recursive: true });
+    for (const file of ['a.png', 'b.png', 'char.png']) writeFileSync(path.join(f.project.rootDir, 'assets', file), VALID_PNG_BUFFER);
+    await f.store.updateProject(projectId, { entities: [{ id: 'hero', kind: 'character', name: 'Hero', description: '', visualPrompt: 'red coat', refAssetPath: 'assets/char.png' }] });
+    const imgAsset = (id: string, name: string) => ({ id, kind: 'image' as const, name, relativePath: `assets/${name}`, mimeType: 'image/png', createdAt: '2026-01-01T00:00:00.000Z' });
+    const txt = (id: string, prompt: string, y: number): CanvasNode => ({ id, type: 'text', position: { x: 0, y }, data: { nodeType: 'text', label: id, status: 'completed', prompt } });
+    const init = await read(); init.nodes[0].data.mode = 'reference-to-video';
+    const imgNode: CanvasNode = { id: 'img', type: 'image', position: { x: 0, y: 200 }, data: { nodeType: 'image', label: 'Ref', status: 'completed', outputAssets: [imgAsset('ia', 'a.png')] } };
+    const locked = { locked: true, characterIds: ['hero'] }; const unlocked = { locked: false, characterIds: ['hero'] };
+    await f.store.updateCanvas(projectId, canvasId, { nodes: [...init.nodes, txt('t1', 'first', 0), txt('t2', 'second', 100), imgNode], edges: [{ id: 'e1', source: 't1', target: nodeId }, { id: 'e2', source: 't2', target: nodeId }, { id: 'ei', source: 'img', target: nodeId }], consistencyLock: locked });
+    assert.equal((await f.submit()).status, 200); assert.equal(f.keys().length, 2);
+    await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
+    const clean = await read(); const media = structuredClone(clean.nodes.find((n) => n.id === nodeId)!); Object.assign(media.data, warning);
+    const originalOutputs = clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![1].outputAssets;
+    const t1 = clean.nodes.find((n) => n.id === 't1')!; const t2 = clean.nodes.find((n) => n.id === 't2')!; const img = structuredClone(clean.nodes.find((n) => n.id === 'img')!);
+    const nextNodes = edit === 'combine' ? [media, txt('t12', 'first\n\nsecond', 0), img] : edit === 'copy' ? [media, { ...structuredClone(t1), id: 't1b' }, { ...structuredClone(t2), id: 't2b' }, img] : edit === 'blank' ? [media, t1, t2, txt('tb', '   ', 150), img] : [media, t1, t2, { ...img, data: { ...img.data, outputAssets: [imgAsset('ib', 'b.png')] } }];
+    const nextEdges = edit === 'combine' ? [{ id: 'e12', source: 't12', target: nodeId }, { id: 'ei', source: 'img', target: nodeId }] : edit === 'copy' ? [{ id: 'e1b', source: 't1b', target: nodeId }, { id: 'e2b', source: 't2b', target: nodeId }, { id: 'ei', source: 'img', target: nodeId }] : edit === 'blank' ? [...clean.edges, { id: 'eb', source: 'tb', target: nodeId }] : clean.edges;
+    assert.equal((await sendPut(clean.revision, nextNodes, nextEdges, unlocked)).status, 200);
+    const latest = await read(); const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, unlocked)).status, 200);
+    const afterLookup = await read(); const data = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
+    if (edit === 'change-image') assert.equal(data.stale, true); else { assert.equal(data.stale, false); assert.equal(data.staleCleanDigest, undefined); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
+  });
 }
 
 
