@@ -2,7 +2,10 @@ import { composePrompt, imageRequestPrompt } from './run-prompt.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { priorState } from '../remake/production-review.ts';
 import { getAllSelectedPresetIds } from '../../shared/node-presets.ts';
-import { createExecutionDigestIndex, sameMediaSelection, tagServerPropagatedStale, transientExecutionKeys } from './node-status.ts';
+import {
+  createExecutionDigestIndex, matchesStaleCleanEvidence, sameMediaSelection,
+  tagServerPropagatedStale, transientExecutionKeys, type StaleEvidence,
+} from './node-status.ts';
 export { tagServerPropagatedStale };
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
@@ -308,17 +311,18 @@ async function isProvenOutdated(
   node: CanvasNode,
   take: NodeTake,
   newerTakes: readonly NodeTake[] = [],
+  evidence: StaleEvidence = { aspectRatio: true, prompt: true, imageInputs: true },
 ): Promise<boolean> {
   const { data } = node;
   const currentRatio = explicitAspectRatio(data.aspectRatio);
   const takeRatio = explicitAspectRatio(take.aspectRatio);
-  if (currentRatio && takeRatio && currentRatio !== takeRatio &&
+  if (evidence.aspectRatio && currentRatio && takeRatio && currentRatio !== takeRatio &&
       !newerTakes.some(newer => explicitAspectRatio(newer.aspectRatio) === currentRatio)) {
     return true;
   }
   const hasLock = Boolean(canvas.consistencyLock?.locked);
   const adaptation = Boolean(project.adaptationMeta && project.tags?.includes('adaptation'));
-  if (!adaptation && !hasLock && !getAllSelectedPresetIds(data.presets).length &&
+  if (evidence.prompt && !adaptation && !hasLock && !getAllSelectedPresetIds(data.presets).length &&
       typeof take.prompt === 'string' && take.prompt.trim().length > 0) {
     const parts = upstreamTextParts(executionEntries(canvas, node), undefined, node.type, canvas);
     const expectedPrompt = await composePrompt(store, project, canvas, node, parts);
@@ -327,7 +331,7 @@ async function isProvenOutdated(
       return true;
     }
   }
-  if (node.type === 'video' && !hasLock) {
+  if (evidence.imageInputs && node.type === 'video' && !hasLock) {
     const order = project.videoOrders?.findLast(
       item => item.canvasId === canvas.id && item.nodeId === node.id && item.take?.id === take.id && item.imageInputs,
     );
@@ -376,13 +380,15 @@ export async function retainOutdatedWarnings(
   const project = await store.getProject(projectId);
   const existingIndex = createExecutionDigestIndex(existing, project.aspectRatio);
   const nextIndex = createExecutionDigestIndex(canvas, project.aspectRatio);
-  const eligible = candidates.filter(({ node, prev }) => {
-    if (typeof prev.data.staleCleanDigest !== 'string') return false;
-    const prevDigest = existingIndex.digest(node.id);
-    const nextDigest = nextIndex.digest(node.id);
-    if (!prevDigest || !nextDigest || prevDigest !== nextDigest) return false;
-    return prev.data.staleCleanDigest !== nextDigest;
-  });
+  const eligible: Array<(typeof candidates)[number] & { evidence: StaleEvidence }> = [];
+  for (const candidate of candidates) {
+    if (typeof candidate.prev.data.staleCleanDigest !== 'string') continue;
+    const prevEv = existingIndex.evidence(candidate.node.id);
+    const nextEv = nextIndex.evidence(candidate.node.id);
+    if (!prevEv || !nextEv || prevEv.full !== nextEv.full) continue;
+    const evidence = matchesStaleCleanEvidence(candidate.prev.data.staleCleanDigest, nextEv);
+    if (evidence) eligible.push({ ...candidate, evidence });
+  }
   if (!eligible.length) return canvas.nodes;
 
   const retainNode = (node: CanvasNode, prev: CanvasNode): CanvasNode => ({
@@ -401,7 +407,7 @@ export async function retainOutdatedWarnings(
   const retainedIds = new Set<string>();
   const remaining: typeof eligible = [];
   for (const candidate of eligible) {
-    if (await isProvenOutdated(store, project, canvas, candidate.node, candidate.take, candidate.newerTakes)) {
+    if (await isProvenOutdated(store, project, canvas, candidate.node, candidate.take, candidate.newerTakes, candidate.evidence)) {
       nodes[candidate.index] = retainNode(candidate.node, candidate.prev);
       retainedIds.add(candidate.node.id);
       changed = true;

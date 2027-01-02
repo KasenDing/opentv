@@ -1279,9 +1279,25 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   const v11: CanvasNode = { ...vOmit, data: { ...vOmit.data, aspectRatio: '1:1' } };
   assert.equal(executionInputDigest(doc([], [v169]), 'v', '16:9'), executionInputDigest(doc([], [vOmit]), 'v', '16:9'));
   assert.notEqual(executionInputDigest(doc([], [v11]), 'v', '16:9'), executionInputDigest(doc([], [vOmit]), 'v', '16:9'));
+  const imgExp = node('m', 'sunset'); imgExp.data.mode = 'text-to-image';
+  const imgImp = node('m', 'sunset'); delete imgImp.data.mode;
+  assert.equal(executionInputDigest(doc([], [imgExp]), 'm'), executionInputDigest(doc([], [imgImp]), 'm'));
+  const imgI2i = node('m', 'sunset'); imgI2i.data.mode = 'image-to-image';
+  assert.notEqual(executionInputDigest(doc([], [imgI2i]), 'm'), executionInputDigest(doc([], [imgImp]), 'm'));
+  const vExp: CanvasNode = { ...vOmit, data: { ...vOmit.data, mode: 'text-to-video' } };
+  assert.equal(executionInputDigest(doc([], [vExp]), 'v'), executionInputDigest(doc([], [vOmit]), 'v'));
+  const vI2v: CanvasNode = { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } };
+  assert.notEqual(executionInputDigest(doc([], [vI2v]), 'v'), executionInputDigest(doc([], [vOmit]), 'v'));
+  const { createExecutionDigestIndex, formatStaleCleanDigest, matchesStaleCleanEvidence } = await import('../server/workflows/node-status.ts');
+  const cleanEv = createExecutionDigestIndex(doc([], [n0])).evidence('x')!;
+  const stored = formatStaleCleanDigest(cleanEv);
+  assert.equal(matchesStaleCleanEvidence(stored, createExecutionDigestIndex(doc([], [n0])).evidence('x')!), null);
+  assert.deepEqual(matchesStaleCleanEvidence(stored, createExecutionDigestIndex(doc([], [seedZero])).evidence('x')!), { aspectRatio: false, prompt: false, imageInputs: false });
+  assert.deepEqual(matchesStaleCleanEvidence(stored, createExecutionDigestIndex(doc([], [neg])).evidence('x')!), { aspectRatio: false, prompt: false, imageInputs: false });
+  assert.deepEqual(matchesStaleCleanEvidence(stored, createExecutionDigestIndex(doc([], [node('x', 'changed')])).evidence('x')!), { aspectRatio: false, prompt: true, imageInputs: false });
+  assert.deepEqual(matchesStaleCleanEvidence('', cleanEv), { aspectRatio: true, prompt: true, imageInputs: true });
 
   // SCC edge cases: self-loop, missing node in cycle, cyclic take switch, and DAG call-order invariance.
-  const { createExecutionDigestIndex } = await import('../server/workflows/node-status.ts');
   const selfLoop = doc([{ id: 's', source: 'a', target: 'a' }], [node('a', 'p')]);
   assert.ok(executionInputDigest(selfLoop, 'a'));
   const missingInCycle = doc([{ id: 'e1', source: 'a', target: 'b' }, { id: 'e2', source: 'b', target: 'a' }, { id: 'm', source: 'ghost', target: 'a' }], [node('a', 'p'), node('b', 'q')]);
@@ -1413,6 +1429,50 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
     assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
 
     await runStale(t, f, afterUndo);
+    const finalData = (await read()).nodes[0].data;
+    assert.equal(f.keys().length, 2);
+    assert.equal(finalData.stale, false);
+    assert.equal(finalData.activeTakeIndex, 1);
+    assert.equal(finalData.takeHistory?.length, 2);
+    assert.deepEqual(finalData.outputAssets, originalOutputs);
+  });
+}
+
+for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const change of ['seed', 'negativePrompt', 'implicit-mode'] as const) {
+  test(`${kind} 2-output batch ${setupMode} ${change} with existing prompt mismatch submits 0 requests`, async (t) => {
+    const f = await setup(t, kind, 2);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
+      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
+    const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
+    const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
+    const lock = setupMode === 'style-unlock' ? unlocked : undefined;
+    if (setupMode === 'style-unlock') {
+      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
+      assert.equal((await f.submit()).status, 200);
+      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
+    } else {
+      const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+        method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
+      });
+      assert.equal(overrideRun.status, 200, await overrideRun.text());
+    }
+    const clean = await read();
+    const originalOutputs = clean.nodes[0].data.takeHistory![1].outputAssets;
+    const editedNodes = structuredClone(clean.nodes);
+    if (change === 'seed') Object.assign(editedNodes[0].data, { seed: 42, ...warning });
+    else if (change === 'negativePrompt') Object.assign(editedNodes[0].data, { negativePrompt: 'blurry', ...warning });
+    else { delete editedNodes[0].data.mode; Object.assign(editedNodes[0].data, warning); }
+    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+    const latest = await read();
+    const lookupNodes = structuredClone(latest.nodes);
+    Object.assign(lookupNodes[0].data, cleared);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+    const afterLookup = await read();
+    assert.equal(afterLookup.nodes[0].data.stale, false);
+    await runStale(t, f, afterLookup);
     const finalData = (await read()).nodes[0].data;
     assert.equal(f.keys().length, 2);
     assert.equal(finalData.stale, false);
