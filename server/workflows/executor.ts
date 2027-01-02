@@ -702,6 +702,7 @@ export class WorkflowExecutor {
     expectedJobId?: string | ((node: CanvasNode) => string),
     revision = new ExecutionRevision(),
     runId?: string,
+    onBefore?: (latest: CanvasDocument) => void,
   ): Promise<CanvasDocument> {
     const { canvas, meta } = await this.withCanvasWriteQueue(projectId, canvasId, async () => {
       let beforeRev: string | undefined;
@@ -723,6 +724,7 @@ export class WorkflowExecutor {
             if (owner && existing.data.lastJobId && existing.data.lastJobId !== owner) {
               return { patch: {}, meta: { updatedNode: null } };
             }
+            onBefore?.(latest);
             const resolvedStatus = typeof status === 'function' ? status(existing) : status;
             const extra = typeof patch === 'function' ? patch(existing) : patch;
             transitionKind = classifyNodeStatusPatch(extra);
@@ -1666,10 +1668,12 @@ export class WorkflowExecutor {
       const { outputAssets, outputMetadataSource } = attached ?? await saveVideoOutputs(this.store, projectId, canvasId, nodeId, order.take,
         [{ buffer: buffer!, mimeType: 'video/mp4' }]);
       const recovery = videoRecovery(project, order, node, this.store.mediaBatches);
+      let beforeCanvas = canvas;
       canvas = await this.setNodeStatus(projectId, canvasId, nodeId,
         recovery.historyOnly ? existing => existing.data.status ?? 'idle' : 'completed',
-        existing => restoredVideoPatch(existing.data, order, outputAssets, outputMetadataSource, recovery), undefined, revision);
-      if (!recovery.historyOnly) canvas = (await this.propagateDownstreamStale(projectId, canvas, nodeId, '上游视频已更新', revision, undefined, current)).canvas;
+        existing => restoredVideoPatch(existing.data, order, outputAssets, outputMetadataSource, recovery), undefined, revision, undefined,
+        latest => { beforeCanvas = latest; });
+      if (!recovery.historyOnly) canvas = (await this.propagateDownstreamStale(projectId, canvas, nodeId, '上游视频已更新', revision, undefined, beforeCanvas)).canvas;
       emitEvent({ type: 'canvas:updated', projectId, canvasId, payload: { canvas } });
     }
     const saved = deliveredVideoTake(canvas, order, this.store.mediaBatches);
@@ -1921,11 +1925,11 @@ export class WorkflowExecutor {
     };
     let savedTakeCost = 0;
     let savedBatchTake = false;
-    let pendingStale = false;
+    let pendingStale = false, beforeOutputCanvas: CanvasDocument | undefined;
     const markOutputChanged = async (updated: CanvasDocument) => {
       pendingStale = false;
       const label = updated.nodes.find(n => n.id === nodeId)?.data.label || effectiveNode.type;
-      const result = await this.propagateDownstreamStale(project.id, updated, nodeId, `上游节点「${label}」已更新`, revision, runId);
+      const result = await this.propagateDownstreamStale(project.id, updated, nodeId, `上游节点「${label}」已更新`, revision, runId, beforeOutputCanvas);
       if (result.staleIds.length) emitEvent({
         type: 'canvas:updated', projectId: project.id, canvasId: updated.id, payload: { canvas: result.canvas },
       });
@@ -2094,7 +2098,8 @@ export class WorkflowExecutor {
         };
         const total = (job.totalCostUsd ?? 0) + (take.costUsd ?? 0);
         canvas = await this.setNodeStatus(project.id, canvas.id, nodeId, batch?.historyOnly ? existing => existing.data.status : 'running',
-          existing => batch?.historyOnly ? batch.recoveredTake(existing, take) : intermediateTake(existing, take, total), ownerJobId, revision, runId);
+          existing => batch?.historyOnly ? batch.recoveredTake(existing, take) : intermediateTake(existing, take, total), ownerJobId, revision, runId,
+          latest => { if (!batch?.historyOnly) beforeOutputCanvas ??= latest; });
         if (videoOrder && this.store.mediaBatches) deliveredVideoTake(canvas, videoOrder);
         succeededCount++;
         pendingStale = !batch?.historyOnly;
@@ -2899,6 +2904,7 @@ export class WorkflowExecutor {
           staleSince: undefined,
         }),
         ownerJobId, revision, runId,
+        latest => { if (!batch?.historyOnly) beforeOutputCanvas ??= latest; },
       );
       if (videoOrder && this.store.mediaBatches) deliveredVideoTake(canvas, videoOrder);
       batch?.committed(canvas);

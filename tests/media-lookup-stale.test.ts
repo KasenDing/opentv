@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test, type TestContext } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import type { CanvasDocument, CanvasNode, CanvasNodeData } from '../shared/types.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { createWorkflowProviderAdapter } from '../server/providers/store.ts';
@@ -17,17 +17,16 @@ const warning = {
 };
 const cleared = { stale: false, staleReason: undefined, staleSince: undefined };
 
-async function runStale(
-  t: TestContext,
-  f: Awaited<ReturnType<typeof setup>>,
-  canvas: CanvasDocument,
-) {
-  const [projectId, canvasId] = f.args;
-  const url = f.url.split('/nodes/')[0];
-  const { useAppStore } = await loadCanvasStore(t);
+const storeCleanups: Array<() => unknown> = [];
+let cachedAppStore: Awaited<ReturnType<typeof loadCanvasStore>> | undefined;
+after(async () => { for (const fn of storeCleanups.reverse()) await fn(); });
+
+async function runStale(_t: TestContext, f: Awaited<ReturnType<typeof setup>>, canvas: CanvasDocument) {
+  const [projectId, canvasId] = f.args; const url = f.url.split('/nodes/')[0];
+  cachedAppStore ??= await loadCanvasStore({ after: (fn: () => unknown) => { storeCleanups.push(fn); } } as unknown as TestContext);
+  const { useAppStore } = cachedAppStore;
   useAppStore.setState({
-    activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: canvas },
-    pushToast: () => {},
+    activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [`${projectId}:${canvasId}`]: canvas }, pushToast: () => {},
     runWorkflow: async (scope: { nodeIds: string[] }) => {
       const res = await f.app.request(`${url}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify(scope) });
       assert.equal(res.status, 200, await res.text());
@@ -921,42 +920,20 @@ test('server-propagated downstream warning survives older-client lookup after up
       mode: 'text-to-image', prompt: 'u-v1', batchCount: 1,
     },
   });
-  await f.store.updateCanvas(projectId, canvasId, {
-    nodes: initial.nodes, edges: [{ id: 'up-to-vid', source: upstreamId, target: videoId }],
-  });
-  await runNode(upstreamId);
-  await runNode(videoId);
-  assert.equal(f.keys().length, 2);
-
-  // Regenerate upstream image so executor.propagateDownstreamStale marks downstream video stale.
-  const edited = await read();
-  edited.nodes.find((n) => n.id === upstreamId)!.data.prompt = 'u-v2';
+  await f.store.updateCanvas(projectId, canvasId, { nodes: initial.nodes, edges: [{ id: 'up-to-vid', source: upstreamId, target: videoId }] });
+  await runNode(upstreamId); await runNode(videoId); assert.equal(f.keys().length, 2);
+  const edited = await read(); edited.nodes.find((n) => n.id === upstreamId)!.data.prompt = 'u-v2';
   await f.store.updateCanvas(projectId, canvasId, { nodes: edited.nodes });
-  await runNode(upstreamId);
-  assert.equal(f.keys().length, 3);
-
-  const afterProp = await read();
-  const propagatedVideo = afterProp.nodes.find((n) => n.id === videoId)!;
-  assert.equal(propagatedVideo.data.stale, true);
-  assert.equal(propagatedVideo.data.staleCleanDigest, '');
-  const expectedWarning = {
-    stale: true, staleReason: propagatedVideo.data.staleReason, staleSince: propagatedVideo.data.staleSince,
-  };
-
-  const legacyNodes = structuredClone(afterProp.nodes);
-  Object.assign(legacyNodes.find((n) => n.id === videoId)!.data, cleared);
-  const put = await f.app.request(url, {
-    method: 'PUT', headers,
-    body: JSON.stringify({ expectedRevision: afterProp.revision, nodes: legacyNodes, edges: afterProp.edges }),
-  });
+  await runNode(upstreamId); assert.equal(f.keys().length, 3);
+  const afterProp = await read(); const propagatedVideo = afterProp.nodes.find((n) => n.id === videoId)!;
+  assert.equal(propagatedVideo.data.stale, true); assert.equal(propagatedVideo.data.staleCleanDigest?.split('|').length, 4);
+  const expectedWarning = { stale: true, staleReason: propagatedVideo.data.staleReason, staleSince: propagatedVideo.data.staleSince };
+  const legacyNodes = structuredClone(afterProp.nodes); Object.assign(legacyNodes.find((n) => n.id === videoId)!.data, cleared);
+  const put = await f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: afterProp.revision, nodes: legacyNodes, edges: afterProp.edges }) });
   assert.equal(put.status, 200, await put.text());
-
   const reloaded = ((await (await f.app.request(url)).json()) as { canvas: CanvasDocument }).canvas;
-  assert.partialDeepStrictEqual(reloaded.nodes.find((n) => n.id === videoId)!.data, expectedWarning);
-  assert.equal(f.keys().length, 3);
-
-  await runStale(t, f, reloaded);
-  assert.equal(f.keys().length, 4);
+  assert.partialDeepStrictEqual(reloaded.nodes.find((n) => n.id === videoId)!.data, expectedWarning); assert.equal(f.keys().length, 3);
+  await runStale(t, f, reloaded); assert.equal(f.keys().length, 4);
   assert.equal((await read()).nodes.find((n) => n.id === videoId)!.data.stale, false);
 });
 
@@ -1472,6 +1449,41 @@ for (const setupMode of ['override', 'unlocked-ref'] as const) for (const action
     assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, setupMode === 'unlocked-ref' ? unlocked : undefined)).status, 200);
     const afterLookup = await read(); const data = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
     if (action === 'switch-keep') assert.equal(data.stale, true); else { assert.equal(data.stale, false); assert.equal(data.staleCleanDigest, undefined); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
+  });
+}
+
+for (const setupMode of ['override', 'unlocked-ref'] as const) for (const action of ['regen-restore', 'partial-restore', 'regen-keep'] as const) {
+  test(`upstream image ${action} (${setupMode}) handles downstream stale accurately`, async (t) => {
+    const { mkdirSync, writeFileSync } = await import('node:fs'); const path = await import('node:path');
+    const { VALID_PNG_BUFFER } = await import('./fixtures/media.ts');
+    const f = await setup(t, 'video', 2); const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0]; const read = () => f.store.getCanvas(projectId, canvasId);
+    const runUp = () => f.app.request(`${url}/nodes/up/run?wait=1`, { method: 'POST', headers, body: '{}' });
+    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges: CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
+      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
+    const upNode: CanvasNode = { id: 'up', type: 'image', position: { x: 0, y: 0 }, data: { nodeType: 'image', label: 'Up', status: 'idle', model: 'opendesign:nano-banana-3', providerId: 'opendesign-account', mode: 'text-to-image', prompt: 'u-v1', batchCount: 1 } };
+    const init = await read(); init.nodes[0].data.mode = 'reference-to-video';
+    const locked = { locked: true, characterIds: ['hero'] }; const unlocked = { locked: false, characterIds: ['hero'] };
+    if (setupMode === 'unlocked-ref') { mkdirSync(path.join(f.project.rootDir, 'assets'), { recursive: true }); writeFileSync(path.join(f.project.rootDir, 'assets/char.png'), VALID_PNG_BUFFER); await f.store.updateProject(projectId, { entities: [{ id: 'hero', kind: 'character', name: 'Hero', description: '', visualPrompt: 'red coat', refAssetPath: 'assets/char.png' }] }); }
+    await f.store.updateCanvas(projectId, canvasId, { nodes: [...init.nodes, upNode], edges: [{ id: 'ui', source: 'up', target: nodeId }] });
+    const upRes = await runUp(); assert.equal(upRes.status, 200, await upRes.text());
+    if (setupMode === 'unlocked-ref') await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
+    const runRes = setupMode === 'override' ? await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }) }) : await f.submit();
+    assert.equal(runRes.status, 200, await runRes.text());
+    const preRegen = await read(); preRegen.nodes.find((n) => n.id === 'up')!.data.batchCount = 2;
+    await f.store.updateCanvas(projectId, canvasId, { nodes: preRegen.nodes, ...(setupMode === 'unlocked-ref' ? { consistencyLock: unlocked } : {}) });
+    const originalOutputs = (await read()).nodes.find((n) => n.id === nodeId)!.data.takeHistory![1].outputAssets;
+    if (action === 'partial-restore') { f.state.onImageSubmitted = () => { if (f.state.imageTasks === 2) f.state.imageFault = { status: 400, body: { error: 'rejected' } }; }; assert.notEqual((await runUp()).status, 200); f.clear(); }
+    else assert.equal((await runUp()).status, 200);
+    assert.equal((await read()).nodes.find((n) => n.id === nodeId)!.data.stale, true);
+    assert.equal((await read()).nodes.find((n) => n.id === 'up')!.data.takeHistory!.length, action === 'partial-restore' ? 2 : 3);
+    if (action !== 'regen-keep') await f.studio.executor.selectNodeTake(projectId, canvasId, 'up', 0);
+    const keysBefore = f.keys().length; const latest = await read(); const lookupNodes = structuredClone(latest.nodes);
+    Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, setupMode === 'unlocked-ref' ? unlocked : undefined)).status, 200);
+    const afterLookup = await read(); const data = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
+    if (action === 'regen-keep') assert.equal(data.stale, true);
+    else { assert.equal(data.stale, false); assert.equal(data.staleCleanDigest, undefined); await runStale(t, f, afterLookup); const finalData = (await read()).nodes.find((n) => n.id === nodeId)!.data; assert.equal(f.keys().length, keysBefore); assert.equal(finalData.activeTakeIndex, 1); assert.equal(finalData.takeHistory?.length, 2); assert.deepEqual(finalData.outputAssets, originalOutputs); }
   });
 }
 
