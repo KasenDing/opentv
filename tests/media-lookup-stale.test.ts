@@ -1150,83 +1150,49 @@ for (const kind of ['image', 'video'] as const) for (const retry of [false, true
     const editedNodes = structuredClone(clean.nodes);
     Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
     assert.equal((await sendPut(clean.revision, { nodes: editedNodes, edges: clean.edges, consistencyLock: locked })).status, 200);
-    const edited = await read();
-    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
-
-    // Unlock the style before reverting the prompt.
+    const edited = await read(); assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
     assert.equal((await sendPut(edited.revision, { consistencyLock: unlocked })).status, 200);
-    const unlockedDoc = await read();
-    const revertedNodes = structuredClone(unlockedDoc.nodes);
+    const unlockedDoc = await read(); const revertedNodes = structuredClone(unlockedDoc.nodes);
     revertedNodes[0].data.prompt = clean.nodes[0].data.prompt;
     assert.equal((await sendPut(unlockedDoc.revision, { nodes: revertedNodes, edges: unlockedDoc.edges, consistencyLock: unlocked })).status, 200);
-    const latest = await read();
-    assert.equal(latest.nodes[0].data.stale, true);
-
+    const latest = await read(); assert.equal(latest.nodes[0].data.stale, true);
     const undoBody = { nodes: structuredClone(clean.nodes), edges: clean.edges, consistencyLock: unlocked };
     if (retry) assert.equal((await sendPut(clean.revision, undoBody)).status, 409);
     assert.equal((await sendPut(latest.revision, undoBody)).status, 200);
-    const afterUndo = await read();
-    assert.equal(afterUndo.nodes[0].data.stale, false);
-    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
-
-    await runStale(t, f, afterUndo);
-    const finalNode = (await read()).nodes[0].data;
-    assert.equal(f.keys().length, 1);
-    assert.equal(finalNode.stale, false);
-    assert.equal(finalNode.activeTakeIndex, 0);
-    assert.equal(finalNode.takeHistory?.length, 1);
-    assert.deepEqual(finalNode.outputAssets, originalTake.outputAssets);
+    const afterUndo = await read(); assert.equal(afterUndo.nodes[0].data.stale, false); assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+    await runStale(t, f, afterUndo); const finalNode = (await read()).nodes[0].data;
+    assert.equal(f.keys().length, 1); assert.equal(finalNode.stale, false); assert.equal(finalNode.activeTakeIndex, 0);
+    assert.equal(finalNode.takeHistory?.length, 1); assert.deepEqual(finalNode.outputAssets, originalTake.outputAssets);
   });
 }
 
 for (const kind of ['image', 'video'] as const) for (const edgePatch of [{ animated: false }, { label: 'ref' }] as const) {
   test(`${kind} legacy Undo with edge ${Object.keys(edgePatch)[0]} change submits 0 requests`, async (t) => {
-    const f = await setup(t, kind, 1);
-    const [projectId, canvasId, nodeId] = f.args;
-    const url = f.url.split('/nodes/')[0];
-    const read = () => f.store.getCanvas(projectId, canvasId);
+    const f = await setup(t, kind, 1); const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0]; const read = () => f.store.getCanvas(projectId, canvasId);
     const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges: CanvasDocument['edges']) =>
       f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges }) });
-
     const initial = await read();
-    initial.nodes.push({
-      id: 'src', type: 'text', position: { x: 0, y: 0 },
-      data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'ctx' },
-    });
+    initial.nodes.push({ id: 'src', type: 'text', position: { x: 0, y: 0 }, data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'ctx' } });
     const baseEdge = { id: 'src-to-media', source: 'src', target: nodeId };
     await f.store.updateCanvas(projectId, canvasId, { nodes: initial.nodes, edges: [baseEdge] });
-
-    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
-      method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
-    });
-    assert.equal(overrideRun.status, 200, await overrideRun.text());
-    assert.equal(f.keys().length, 1);
-    const clean = await read();
-    const originalTake = clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0];
-
+    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }) });
+    assert.equal(overrideRun.status, 200, await overrideRun.text()); assert.equal(f.keys().length, 1);
+    const clean = await read(); const originalTake = clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0];
     const editedNodes = structuredClone(clean.nodes);
     Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, { prompt: 'edited', ...warning });
     assert.equal((await sendPut(clean.revision, editedNodes, clean.edges)).status, 200);
-    const edited = await read();
-    const revertedNodes = structuredClone(edited.nodes);
+    const edited = await read(); const revertedNodes = structuredClone(edited.nodes);
     revertedNodes.find((n) => n.id === nodeId)!.data.prompt = clean.nodes.find((n) => n.id === nodeId)!.data.prompt;
     assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges)).status, 200);
-    const latest = await read();
-
-    // Older client restores clean nodes while changing only edge appearance (animated / label).
-    const styledEdges = [{ ...baseEdge, ...edgePatch }];
+    const latest = await read(); const styledEdges = [{ ...baseEdge, ...edgePatch }];
     assert.equal((await sendPut(latest.revision, structuredClone(clean.nodes), styledEdges)).status, 200);
     const afterUndo = await read();
     assert.equal(afterUndo.nodes.find((n) => n.id === nodeId)!.data.stale, false);
     assert.equal(afterUndo.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, undefined);
-
-    await runStale(t, f, afterUndo);
-    const finalNode = (await read()).nodes.find((n) => n.id === nodeId)!.data;
-    assert.equal(f.keys().length, 1);
-    assert.equal(finalNode.stale, false);
-    assert.equal(finalNode.activeTakeIndex, 0);
-    assert.equal(finalNode.takeHistory?.length, 1);
-    assert.deepEqual(finalNode.outputAssets, originalTake.outputAssets);
+    await runStale(t, f, afterUndo); const finalNode = (await read()).nodes.find((n) => n.id === nodeId)!.data;
+    assert.equal(f.keys().length, 1); assert.equal(finalNode.stale, false); assert.equal(finalNode.activeTakeIndex, 0);
+    assert.equal(finalNode.takeHistory?.length, 1); assert.deepEqual(finalNode.outputAssets, originalTake.outputAssets);
   });
 }
 
@@ -1316,6 +1282,18 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   const vConnImplicit = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, vOmit])).evidence('v')!;
   assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnImplicit), null);
   assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnT2v)?.imageInputs, true);
+  // Prompt evidence follows canvas.nodes order for images and compares final joined '\n\n' text.
+  const tA = { ...t1, id: 'tA', data: { ...t1.data, prompt: 'A' } };
+  const tB = { ...t1, id: 'tB', data: { ...t1.data, prompt: 'B' } };
+  const tA2 = { ...tA, id: 'tA2' };
+  const tAB = { ...tA, id: 'tAB', data: { ...tA.data, prompt: 'A\n\nB' } };
+  const ordBase = createExecutionDigestIndex(doc([{ id: 'eb', source: 'tB', target: 'x' }, { id: 'ea', source: 'tA', target: 'x' }], [n0, tA, tB])).evidence('x')!;
+  const ordCopy = createExecutionDigestIndex(doc([{ id: 'eb', source: 'tB', target: 'x' }, { id: 'ea', source: 'tA2', target: 'x' }], [n0, tA2, tB])).evidence('x')!;
+  const ordSwap = createExecutionDigestIndex(doc([{ id: 'eb', source: 'tB', target: 'x' }, { id: 'ea', source: 'tA', target: 'x' }], [n0, tB, tA])).evidence('x')!;
+  const ordJoin = createExecutionDigestIndex(doc([{ id: 'eab', source: 'tAB', target: 'x' }], [n0, tAB])).evidence('x')!;
+  assert.equal(ordCopy.prompt, ordBase.prompt);
+  assert.notEqual(ordSwap.prompt, ordBase.prompt);
+  assert.equal(ordJoin.prompt, ordBase.prompt);
 
   // SCC edge cases: self-loop, missing node in cycle, cyclic take switch, and DAG call-order invariance.
   const selfLoop = doc([{ id: 's', source: 'a', target: 'a' }], [node('a', 'p')]);
@@ -1384,109 +1362,110 @@ async function assertBatchUnchanged(
   assert.deepEqual(finalData.outputAssets, originalOutputs);
 }
 
-for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const equiv of ['whitespace', 'empty-negative'] as const) {
-  test(`${kind} 2-output batch ${setupMode} Undo with ${equiv} equivalent input submits 0 requests`, async (t) => {
-    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
-    const editedNodes = structuredClone(clean.nodes);
-    Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
-    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
-    const edited = await read();
-    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
-    const revertedNodes = structuredClone(edited.nodes);
-    Object.assign(revertedNodes[0].data, equiv === 'whitespace' ? { prompt: '  original  ' } : { prompt: 'original', negativePrompt: '' });
-    assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
-    const latest = await read();
-    assert.equal(latest.nodes[0].data.stale, true);
-    const lookupNodes = structuredClone(latest.nodes);
-    Object.assign(lookupNodes[0].data, cleared);
-    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
-    const afterUndo = await read();
-    assert.equal(afterUndo.nodes[0].data.stale, false);
-    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
-    await assertBatchUnchanged(t, f, nodeId, read, afterUndo, originalOutputs);
-  });
-}
-
 for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) {
+  const mkText = (id: string, prompt: string, y: number): CanvasNode => ({
+    id, type: 'text', position: { x: 0, y }, data: { nodeType: 'text', label: id, status: 'completed', prompt },
+  });
+  for (const equiv of ['whitespace', 'empty-negative'] as const) {
+    test(`${kind} 2-output batch ${setupMode} Undo with ${equiv} equivalent input submits 0 requests`, async (t) => {
+      const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
+      const editedNodes = structuredClone(clean.nodes); Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
+      assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+      const edited = await read(); assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
+      const revertedNodes = structuredClone(edited.nodes);
+      Object.assign(revertedNodes[0].data, equiv === 'whitespace' ? { prompt: '  original  ' } : { prompt: 'original', negativePrompt: '' });
+      assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
+      const latest = await read(); assert.equal(latest.nodes[0].data.stale, true);
+      const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes[0].data, cleared);
+      assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+      const afterUndo = await read(); assert.equal(afterUndo.nodes[0].data.stale, false); assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+      await assertBatchUnchanged(t, f, nodeId, read, afterUndo, originalOutputs);
+    });
+  }
   test(`${kind} 2-output batch ${setupMode} Undo restoring default ${kind === 'video' ? 'generateAudio' : 'aspectRatio'} submits 0 requests`, async (t) => {
     const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
       if (kind === 'image') await fx.store.updateProject(fx.args[0], { aspectRatio: '16:9' });
       const initial = await fx.store.getCanvas(fx.args[0], fx.args[1]);
-      delete initial.nodes[0].data.generateAudio;
-      delete initial.nodes[0].data.aspectRatio;
+      delete initial.nodes[0].data.generateAudio; delete initial.nodes[0].data.aspectRatio;
       await fx.store.updateCanvas(fx.args[0], fx.args[1], { nodes: initial.nodes });
     });
     const editedNodes = structuredClone(clean.nodes);
     Object.assign(editedNodes[0].data, { ...(kind === 'video' ? { generateAudio: true } : { aspectRatio: '1:1' as const }), ...warning });
     assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
-    const edited = await read();
-    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
+    const edited = await read(); assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
     const revertedNodes = structuredClone(edited.nodes);
     Object.assign(revertedNodes[0].data, kind === 'video' ? { generateAudio: false } : { aspectRatio: '16:9' as const });
     assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
-    const latest = await read();
-    assert.equal(latest.nodes[0].data.stale, true);
-    const lookupNodes = structuredClone(latest.nodes);
-    Object.assign(lookupNodes[0].data, cleared);
+    const latest = await read(); assert.equal(latest.nodes[0].data.stale, true);
+    const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes[0].data, cleared);
     assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
-    const afterUndo = await read();
-    assert.equal(afterUndo.nodes[0].data.stale, false);
-    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+    const afterUndo = await read(); assert.equal(afterUndo.nodes[0].data.stale, false); assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
     await assertBatchUnchanged(t, f, nodeId, read, afterUndo, originalOutputs);
   });
-}
-
-for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const change of ['seed', 'negativePrompt', 'implicit-mode'] as const) {
-  test(`${kind} 2-output batch ${setupMode} ${change} with existing prompt mismatch submits 0 requests`, async (t) => {
-    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
-    const editedNodes = structuredClone(clean.nodes);
-    if (change === 'seed') Object.assign(editedNodes[0].data, { seed: 42, ...warning });
-    else if (change === 'negativePrompt') Object.assign(editedNodes[0].data, { negativePrompt: 'blurry', ...warning });
-    else { delete editedNodes[0].data.mode; Object.assign(editedNodes[0].data, warning); }
-    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
-    const latest = await read();
-    const lookupNodes = structuredClone(latest.nodes);
-    Object.assign(lookupNodes[0].data, cleared);
-    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
-    const afterLookup = await read();
-    assert.equal(afterLookup.nodes[0].data.stale, false);
-    await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs);
-  });
-}
-
-for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const editKind of ['indirect-text', 'shadowed-prompt', 'consumed-text'] as const) {
-  if (setupMode === 'override' && editKind === 'consumed-text') continue;
-  test(`${kind} 2-output batch ${setupMode} ${editKind} conflict-retry lookup handles stale accurately`, async (t) => {
-    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
-      const init = await fx.store.getCanvas(fx.args[0], fx.args[1]);
-      const textNode = (id: string, prompt: string, outputText?: string): CanvasNode => ({
-        id, type: 'text', position: { x: 0, y: 0 },
-        data: { nodeType: 'text', label: id, status: 'completed', prompt, ...(outputText ? { outputText } : {}) },
-      });
-      init.nodes.push(textNode('t1', 'outer-v1'), textNode('t2', 'inner-v1', 'shown-v1'));
-      await fx.store.updateCanvas(fx.args[0], fx.args[1], {
-        nodes: init.nodes, edges: [{ id: 'e1', source: 't1', target: 't2' }, { id: 'e2', source: 't2', target: fx.args[2] }],
-      });
-    });
-    const editedNodes = structuredClone(clean.nodes);
-    if (editKind === 'indirect-text') editedNodes.find((n) => n.id === 't1')!.data.prompt = 'outer-v2';
-    else if (editKind === 'shadowed-prompt') editedNodes.find((n) => n.id === 't2')!.data.prompt = 'inner-v2';
-    else editedNodes.find((n) => n.id === 't2')!.data.outputText = 'shown-v2';
-    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, warning);
-    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
-    const latest = await read();
-    const lookupNodes = structuredClone(latest.nodes);
-    Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
-    assert.equal((await sendPut(clean.revision, lookupNodes, latest.edges, lock)).status, 409);
-    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
-    const afterLookup = await read();
-    const nodeData = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
-    if (editKind === 'consumed-text') assert.equal(nodeData.stale, true);
-    else {
-      assert.equal(nodeData.stale, false);
+  for (const change of ['seed', 'negativePrompt', 'implicit-mode'] as const) {
+    test(`${kind} 2-output batch ${setupMode} ${change} with existing prompt mismatch submits 0 requests`, async (t) => {
+      const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
+      const editedNodes = structuredClone(clean.nodes);
+      if (change === 'seed') Object.assign(editedNodes[0].data, { seed: 42, ...warning });
+      else if (change === 'negativePrompt') Object.assign(editedNodes[0].data, { negativePrompt: 'blurry', ...warning });
+      else { delete editedNodes[0].data.mode; Object.assign(editedNodes[0].data, warning); }
+      assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+      const latest = await read(); const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes[0].data, cleared);
+      assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+      const afterLookup = await read(); assert.equal(afterLookup.nodes[0].data.stale, false);
       await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs);
-    }
-  });
+    });
+  }
+  for (const editKind of ['indirect-text', 'shadowed-prompt', 'consumed-text'] as const) {
+    if (setupMode === 'override' && editKind === 'consumed-text') continue;
+    test(`${kind} 2-output batch ${setupMode} ${editKind} conflict-retry lookup handles stale accurately`, async (t) => {
+      const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
+        const init = await fx.store.getCanvas(fx.args[0], fx.args[1]);
+        const t2 = { ...mkText('t2', 'inner-v1', 100), data: { ...mkText('t2', 'inner-v1', 100).data, outputText: 'shown-v1' } };
+        init.nodes.push(mkText('t1', 'outer-v1', 0), t2);
+        await fx.store.updateCanvas(fx.args[0], fx.args[1], {
+          nodes: init.nodes, edges: [{ id: 'e1', source: 't1', target: 't2' }, { id: 'e2', source: 't2', target: fx.args[2] }],
+        });
+      });
+      const editedNodes = structuredClone(clean.nodes);
+      if (editKind === 'indirect-text') editedNodes.find((n) => n.id === 't1')!.data.prompt = 'outer-v2';
+      else if (editKind === 'shadowed-prompt') editedNodes.find((n) => n.id === 't2')!.data.prompt = 'inner-v2';
+      else editedNodes.find((n) => n.id === 't2')!.data.outputText = 'shown-v2';
+      Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, warning);
+      assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+      const latest = await read(); const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
+      assert.equal((await sendPut(clean.revision, lookupNodes, latest.edges, lock)).status, 409);
+      assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+      const afterLookup = await read(); const nodeData = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
+      if (editKind === 'consumed-text') assert.equal(nodeData.stale, true);
+      else { assert.equal(nodeData.stale, false); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
+    });
+  }
+  for (const variant of kind === 'image' ? ['combine-blocks', 'replace-copy', 'reorder-sources'] as const : ['combine-blocks'] as const) {
+    test(`${kind} 2-output batch ${setupMode} ${variant} lookup handles stale accurately`, async (t) => {
+      const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
+        const init = await fx.store.getCanvas(fx.args[0], fx.args[1]);
+        init.nodes.push(mkText('t1', 'first', 0), mkText('t2', 'second', 100));
+        // Edge order (t2 before t1) intentionally differs from canvas.nodes order (t1 before t2).
+        await fx.store.updateCanvas(fx.args[0], fx.args[1], {
+          nodes: init.nodes, edges: [{ id: 'e2', source: 't2', target: fx.args[2] }, { id: 'e1', source: 't1', target: fx.args[2] }],
+        });
+      });
+      const media = structuredClone(clean.nodes.find((n) => n.id === nodeId)!);
+      Object.assign(media.data, warning);
+      const t1 = clean.nodes.find((n) => n.id === 't1')!; const t2 = clean.nodes.find((n) => n.id === 't2')!;
+      const nextNodes = variant === 'combine-blocks' ? [media, mkText('t12', 'first\n\nsecond', 0)]
+        : variant === 'replace-copy' ? [media, { ...structuredClone(t1), id: 't1b' }, t2] : [media, t2, { ...structuredClone(t1), id: 't1b' }];
+      const nextEdges = variant === 'combine-blocks' ? [{ id: 'e12', source: 't12', target: nodeId }]
+        : [{ id: 'e2', source: 't2', target: nodeId }, { id: 'e1b', source: 't1b', target: nodeId }];
+      assert.equal((await sendPut(clean.revision, nextNodes, nextEdges, lock)).status, 200);
+      const latest = await read(); const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
+      assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+      const afterLookup = await read(); const nodeData = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
+      if (variant === 'reorder-sources') assert.equal(nodeData.stale, true);
+      else { assert.equal(nodeData.stale, false); assert.equal(nodeData.staleCleanDigest, undefined); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
+    });
+  }
 }
 
 

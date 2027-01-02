@@ -92,17 +92,12 @@ function pickKeys(
 
 function pickEvidenceFields(
   node: CanvasNode,
-  kind: 'prompt-self' | 'image-self' | 'image-anc',
+  kind: 'image-self' | 'image-anc',
   resolvedMode?: string,
 ): Record<string, unknown> {
   const { data } = node;
   const copy: Record<string, unknown> = {};
-  if (kind === 'prompt-self') {
-    const prompt = trimmedString(data.prompt);
-    if (prompt !== undefined) copy.prompt = prompt;
-    const presets = normalizePresets(data.presets);
-    if (presets !== undefined) copy.presets = presets;
-  } else if (kind === 'image-self') {
+  if (kind === 'image-self') {
     for (const key of ['inputAssets', 'referenceLinks'] as const) {
       const val = data[key];
       if (Array.isArray(val) && val.length > 0) copy[key] = val;
@@ -193,6 +188,7 @@ export function createExecutionDigestIndex(
   evidence: (nodeId: string) => ExecutionEvidence | undefined;
 } {
   let byId: Map<string, CanvasNode> | undefined;
+  let nodeOrder: Map<string, number> | undefined;
   let parentsByTarget: Map<string, string[]> | undefined;
   let incomingByTarget: Map<string, string[]> | undefined;
   let incomingEdgeObjsByTarget: Map<string, CanvasDocument['edges']> | undefined;
@@ -201,7 +197,12 @@ export function createExecutionDigestIndex(
 
   const ensureIndex = () => {
     if (byId) return;
-    byId = new Map(canvas.nodes.map(node => [node.id, node]));
+    byId = new Map();
+    nodeOrder = new Map();
+    canvas.nodes.forEach((node, index) => {
+      byId!.set(node.id, node);
+      nodeOrder!.set(node.id, index);
+    });
     const parentSets = new Map<string, Set<string>>();
     incomingByTarget = new Map();
     incomingEdgeObjsByTarget = new Map();
@@ -239,6 +240,7 @@ export function createExecutionDigestIndex(
         }
       }
     }
+    nodes.sort((a, b) => nodeOrder!.get(a.id)! - nodeOrder!.get(b.id)!);
     return { ...canvas, nodes, edges };
   };
 
@@ -479,7 +481,10 @@ export function createExecutionDigestIndex(
         getOrderedIncomingEntries(localCanvas, nodeId, node.type),
         undefined, node.type, localCanvas,
       );
-      const prompt = sha256(JSON.stringify(canonicalize([pickEvidenceFields(node, 'prompt-self'), parts])));
+      const joinedPrompt = [node.data.prompt?.trim(), ...parts]
+        .filter((p): p is string => Boolean(p && p.length > 0))
+        .join('\n\n');
+      const prompt = sha256(JSON.stringify(canonicalize([joinedPrompt, normalizePresets(node.data.presets) ?? null])));
       const image = node.type === 'video' ? imageDigest(nodeId) : '';
       if (image === undefined) return undefined;
       return { full, aspect: sha256(resolvedRatio), prompt, image };
