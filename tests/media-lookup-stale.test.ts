@@ -1296,6 +1296,26 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   assert.deepEqual(matchesStaleCleanEvidence(stored, createExecutionDigestIndex(doc([], [neg])).evidence('x')!), { aspectRatio: false, prompt: false, imageInputs: false });
   assert.deepEqual(matchesStaleCleanEvidence(stored, createExecutionDigestIndex(doc([], [node('x', 'changed')])).evidence('x')!), { aspectRatio: false, prompt: true, imageInputs: false });
   assert.deepEqual(matchesStaleCleanEvidence('', cleanEv), { aspectRatio: true, prompt: true, imageInputs: true });
+  const t1 = { ...node('t1', 'outer'), type: 'text' as const, data: { ...node('t1', 'outer').data, nodeType: 'text' as const } };
+  const t2 = { ...node('t2', 'inner'), type: 'text' as const, data: { ...node('t2', 'inner').data, nodeType: 'text' as const, outputText: 'shown' } };
+  const txEdges = [{ id: 'e1', source: 't1', target: 't2' }, { id: 'e2', source: 't2', target: 'x' }];
+  const txBase = createExecutionDigestIndex(doc(txEdges, [t1, t2, n0])).evidence('x')!;
+  const t1Edited = { ...t1, data: { ...t1.data, prompt: 'outer2' } };
+  const t2Shadow = { ...t2, data: { ...t2.data, prompt: 'inner2' } };
+  assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(txBase), createExecutionDigestIndex(doc(txEdges, [t1Edited, t2Shadow, n0])).evidence('x')!)?.prompt, false);
+  const t2Out = { ...t2, data: { ...t2.data, outputText: 'shown2' } };
+  assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(txBase), createExecutionDigestIndex(doc(txEdges, [t1, t2Out, n0])).evidence('x')!)?.prompt, true);
+  const sb: CanvasNode = { id: 'sb', type: 'script', position: { x: 0, y: 0 }, data: { nodeType: 'script', label: 'SB', status: 'idle', mode: 'manual', prompt: 'brief', storyIdea: 'old', scriptShots: [{ id: 's1', index: 1, title: 'S1', scene: 'SC', visualPrompt: 'shot', durationSec: 3 }] } };
+  const sbEdges = [{ id: 'e1', source: 't1', target: 'sb' }, { id: 'e2', source: 'sb', target: 'x' }];
+  const sbBase = createExecutionDigestIndex(doc(sbEdges, [t1, sb, n0])).evidence('x')!;
+  assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(sbBase), createExecutionDigestIndex(doc(sbEdges, [t1Edited, sb, n0])).evidence('x')!)?.prompt, true);
+  const imgSrc = node('img', 'pic');
+  const vConnEdges = [{ id: 'iv', source: 'img', target: 'v' }];
+  const vConnBase = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } }])).evidence('v')!;
+  const vConnT2v = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, { ...vOmit, data: { ...vOmit.data, mode: 'text-to-video' } }])).evidence('v')!;
+  const vConnImplicit = createExecutionDigestIndex(doc(vConnEdges, [imgSrc, vOmit])).evidence('v')!;
+  assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnImplicit), null);
+  assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnT2v)?.imageInputs, true);
 
   // SCC edge cases: self-loop, missing node in cycle, cyclic take switch, and DAG call-order invariance.
   const selfLoop = doc([{ id: 's', source: 'a', target: 'a' }], [node('a', 'p')]);
@@ -1315,152 +1335,110 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   assert.equal(idxCycFirst.digest('z'), dFirst);
 });
 
-for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const equiv of ['whitespace', 'empty-negative'] as const) {
-  test(`${kind} 2-output batch ${setupMode} Undo with ${equiv} equivalent input submits 0 requests`, async (t) => {
-    const f = await setup(t, kind, 2);
-    const [projectId, canvasId, nodeId] = f.args;
-    const url = f.url.split('/nodes/')[0];
-    const read = () => f.store.getCanvas(projectId, canvasId);
-    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
-      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
-
-    const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
-    const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
-    if (setupMode === 'style-unlock') {
-      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
-      assert.equal((await f.submit()).status, 200);
-      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
-    } else {
-      const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
-        method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
-      });
-      assert.equal(overrideRun.status, 200, await overrideRun.text());
-    }
-    assert.equal(f.keys().length, 2);
-    const clean = await read();
-    const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
-    assert.equal(cleanNode.data.activeTakeIndex, 1);
-    assert.equal(cleanNode.data.takeHistory?.length, 2);
-    const originalOutputs = cleanNode.data.takeHistory![1].outputAssets;
-
-    const editedNodes = structuredClone(clean.nodes);
-    Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
-    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, setupMode === 'style-unlock' ? unlocked : undefined)).status, 200);
-    const edited = await read();
-    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
-
-    const equivPatch = equiv === 'whitespace' ? { prompt: '  original  ' } : { prompt: 'original', negativePrompt: '' };
-    const revertedNodes = structuredClone(edited.nodes);
-    Object.assign(revertedNodes[0].data, equivPatch);
-    assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, setupMode === 'style-unlock' ? unlocked : undefined)).status, 200);
-    const latest = await read();
-    assert.equal(latest.nodes[0].data.stale, true);
-
-    const lookupNodes = structuredClone(latest.nodes);
-    Object.assign(lookupNodes[0].data, cleared);
-    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, setupMode === 'style-unlock' ? unlocked : undefined)).status, 200);
-    const afterUndo = await read();
-    assert.equal(afterUndo.nodes[0].data.stale, false);
-    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
-
-    await runStale(t, f, afterUndo);
-    const finalData = (await read()).nodes[0].data;
-    assert.equal(f.keys().length, 2);
-    assert.equal(finalData.stale, false);
-    assert.equal(finalData.activeTakeIndex, 1);
-    assert.equal(finalData.takeHistory?.length, 2);
-    assert.deepEqual(finalData.outputAssets, originalOutputs);
-  });
+async function setupBatch2(
+  t: TestContext, kind: 'image' | 'video', setupMode: 'style-unlock' | 'override',
+  prep?: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+) {
+  const f = await setup(t, kind, 2);
+  const [projectId, canvasId, nodeId] = f.args;
+  const url = f.url.split('/nodes/')[0];
+  const read = () => f.store.getCanvas(projectId, canvasId);
+  const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
+    f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
+  if (prep) await prep(f);
+  const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
+  const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
+  const lock = setupMode === 'style-unlock' ? unlocked : undefined;
+  if (setupMode === 'style-unlock') {
+    await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
+    assert.equal((await f.submit()).status, 200);
+    await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
+  } else {
+    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
+    });
+    assert.equal(overrideRun.status, 200, await overrideRun.text());
+  }
+  assert.equal(f.keys().length, 2);
+  const clean = await read();
+  const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
+  assert.equal(cleanNode.data.activeTakeIndex, 1);
+  assert.equal(cleanNode.data.takeHistory?.length, 2);
+  return { f, nodeId, read, sendPut, lock, clean, originalOutputs: cleanNode.data.takeHistory![1].outputAssets };
 }
 
-for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) {
-  test(`${kind} 2-output batch ${setupMode} Undo restoring default ${kind === 'video' ? 'generateAudio' : 'aspectRatio'} submits 0 requests`, async (t) => {
-    const f = await setup(t, kind, 2);
-    const [projectId, canvasId, nodeId] = f.args;
-    const url = f.url.split('/nodes/')[0];
-    const read = () => f.store.getCanvas(projectId, canvasId);
-    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
-      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
-    if (kind === 'image') await f.store.updateProject(projectId, { aspectRatio: '16:9' });
-    const initial = await read();
-    delete initial.nodes[0].data.generateAudio;
-    delete initial.nodes[0].data.aspectRatio;
-    await f.store.updateCanvas(projectId, canvasId, { nodes: initial.nodes });
+async function assertBatchUnchanged(
+  t: TestContext,
+  f: Awaited<ReturnType<typeof setup>>,
+  nodeId: string,
+  read: () => Promise<CanvasDocument>,
+  afterLookup: CanvasDocument,
+  originalOutputs: CanvasNodeData['outputAssets'],
+) {
+  await runStale(t, f, afterLookup);
+  const finalData = (await read()).nodes.find((n) => n.id === nodeId)!.data;
+  assert.equal(f.keys().length, 2);
+  assert.equal(finalData.stale, false);
+  assert.equal(finalData.activeTakeIndex, 1);
+  assert.equal(finalData.takeHistory?.length, 2);
+  assert.deepEqual(finalData.outputAssets, originalOutputs);
+}
 
-    const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
-    const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
-    const lock = setupMode === 'style-unlock' ? unlocked : undefined;
-    if (setupMode === 'style-unlock') {
-      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
-      assert.equal((await f.submit()).status, 200);
-      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
-    } else {
-      const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
-        method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
-      });
-      assert.equal(overrideRun.status, 200, await overrideRun.text());
-    }
-    assert.equal(f.keys().length, 2);
-    const clean = await read();
-    const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
-    assert.equal(cleanNode.data.activeTakeIndex, 1);
-    assert.equal(cleanNode.data.takeHistory?.length, 2);
-    const originalOutputs = cleanNode.data.takeHistory![1].outputAssets;
-
-    const editedPatch = kind === 'video' ? { generateAudio: true } : { aspectRatio: '1:1' as const };
-    const restoredPatch = kind === 'video' ? { generateAudio: false } : { aspectRatio: '16:9' as const };
+for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const equiv of ['whitespace', 'empty-negative'] as const) {
+  test(`${kind} 2-output batch ${setupMode} Undo with ${equiv} equivalent input submits 0 requests`, async (t) => {
+    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
     const editedNodes = structuredClone(clean.nodes);
-    Object.assign(editedNodes[0].data, { ...editedPatch, ...warning });
+    Object.assign(editedNodes[0].data, { prompt: 'edited', ...warning });
     assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
     const edited = await read();
     assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
-
     const revertedNodes = structuredClone(edited.nodes);
-    Object.assign(revertedNodes[0].data, restoredPatch);
+    Object.assign(revertedNodes[0].data, equiv === 'whitespace' ? { prompt: '  original  ' } : { prompt: 'original', negativePrompt: '' });
     assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
     const latest = await read();
     assert.equal(latest.nodes[0].data.stale, true);
-
     const lookupNodes = structuredClone(latest.nodes);
     Object.assign(lookupNodes[0].data, cleared);
     assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
     const afterUndo = await read();
     assert.equal(afterUndo.nodes[0].data.stale, false);
     assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+    await assertBatchUnchanged(t, f, nodeId, read, afterUndo, originalOutputs);
+  });
+}
 
-    await runStale(t, f, afterUndo);
-    const finalData = (await read()).nodes[0].data;
-    assert.equal(f.keys().length, 2);
-    assert.equal(finalData.stale, false);
-    assert.equal(finalData.activeTakeIndex, 1);
-    assert.equal(finalData.takeHistory?.length, 2);
-    assert.deepEqual(finalData.outputAssets, originalOutputs);
+for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) {
+  test(`${kind} 2-output batch ${setupMode} Undo restoring default ${kind === 'video' ? 'generateAudio' : 'aspectRatio'} submits 0 requests`, async (t) => {
+    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
+      if (kind === 'image') await fx.store.updateProject(fx.args[0], { aspectRatio: '16:9' });
+      const initial = await fx.store.getCanvas(fx.args[0], fx.args[1]);
+      delete initial.nodes[0].data.generateAudio;
+      delete initial.nodes[0].data.aspectRatio;
+      await fx.store.updateCanvas(fx.args[0], fx.args[1], { nodes: initial.nodes });
+    });
+    const editedNodes = structuredClone(clean.nodes);
+    Object.assign(editedNodes[0].data, { ...(kind === 'video' ? { generateAudio: true } : { aspectRatio: '1:1' as const }), ...warning });
+    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+    const edited = await read();
+    assert.equal(typeof edited.nodes[0].data.staleCleanDigest, 'string');
+    const revertedNodes = structuredClone(edited.nodes);
+    Object.assign(revertedNodes[0].data, kind === 'video' ? { generateAudio: false } : { aspectRatio: '16:9' as const });
+    assert.equal((await sendPut(edited.revision, revertedNodes, edited.edges, lock)).status, 200);
+    const latest = await read();
+    assert.equal(latest.nodes[0].data.stale, true);
+    const lookupNodes = structuredClone(latest.nodes);
+    Object.assign(lookupNodes[0].data, cleared);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+    const afterUndo = await read();
+    assert.equal(afterUndo.nodes[0].data.stale, false);
+    assert.equal(afterUndo.nodes[0].data.staleCleanDigest, undefined);
+    await assertBatchUnchanged(t, f, nodeId, read, afterUndo, originalOutputs);
   });
 }
 
 for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const change of ['seed', 'negativePrompt', 'implicit-mode'] as const) {
   test(`${kind} 2-output batch ${setupMode} ${change} with existing prompt mismatch submits 0 requests`, async (t) => {
-    const f = await setup(t, kind, 2);
-    const [projectId, canvasId, nodeId] = f.args;
-    const url = f.url.split('/nodes/')[0];
-    const read = () => f.store.getCanvas(projectId, canvasId);
-    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges = [] as CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
-      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
-    const locked = { locked: true, characterIds: [], stylePrompt: 'watercolor wash' };
-    const unlocked = { locked: false, characterIds: [], stylePrompt: 'watercolor wash' };
-    const lock = setupMode === 'style-unlock' ? unlocked : undefined;
-    if (setupMode === 'style-unlock') {
-      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: locked });
-      assert.equal((await f.submit()).status, 200);
-      await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
-    } else {
-      const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
-        method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }),
-      });
-      assert.equal(overrideRun.status, 200, await overrideRun.text());
-    }
-    const clean = await read();
-    const originalOutputs = clean.nodes[0].data.takeHistory![1].outputAssets;
+    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode);
     const editedNodes = structuredClone(clean.nodes);
     if (change === 'seed') Object.assign(editedNodes[0].data, { seed: 42, ...warning });
     else if (change === 'negativePrompt') Object.assign(editedNodes[0].data, { negativePrompt: 'blurry', ...warning });
@@ -1472,13 +1450,42 @@ for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-
     assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
     const afterLookup = await read();
     assert.equal(afterLookup.nodes[0].data.stale, false);
-    await runStale(t, f, afterLookup);
-    const finalData = (await read()).nodes[0].data;
-    assert.equal(f.keys().length, 2);
-    assert.equal(finalData.stale, false);
-    assert.equal(finalData.activeTakeIndex, 1);
-    assert.equal(finalData.takeHistory?.length, 2);
-    assert.deepEqual(finalData.outputAssets, originalOutputs);
+    await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs);
+  });
+}
+
+for (const kind of ['image', 'video'] as const) for (const setupMode of ['style-unlock', 'override'] as const) for (const editKind of ['indirect-text', 'shadowed-prompt', 'consumed-text'] as const) {
+  if (setupMode === 'override' && editKind === 'consumed-text') continue;
+  test(`${kind} 2-output batch ${setupMode} ${editKind} conflict-retry lookup handles stale accurately`, async (t) => {
+    const { f, nodeId, read, sendPut, lock, clean, originalOutputs } = await setupBatch2(t, kind, setupMode, async (fx) => {
+      const init = await fx.store.getCanvas(fx.args[0], fx.args[1]);
+      const textNode = (id: string, prompt: string, outputText?: string): CanvasNode => ({
+        id, type: 'text', position: { x: 0, y: 0 },
+        data: { nodeType: 'text', label: id, status: 'completed', prompt, ...(outputText ? { outputText } : {}) },
+      });
+      init.nodes.push(textNode('t1', 'outer-v1'), textNode('t2', 'inner-v1', 'shown-v1'));
+      await fx.store.updateCanvas(fx.args[0], fx.args[1], {
+        nodes: init.nodes, edges: [{ id: 'e1', source: 't1', target: 't2' }, { id: 'e2', source: 't2', target: fx.args[2] }],
+      });
+    });
+    const editedNodes = structuredClone(clean.nodes);
+    if (editKind === 'indirect-text') editedNodes.find((n) => n.id === 't1')!.data.prompt = 'outer-v2';
+    else if (editKind === 'shadowed-prompt') editedNodes.find((n) => n.id === 't2')!.data.prompt = 'inner-v2';
+    else editedNodes.find((n) => n.id === 't2')!.data.outputText = 'shown-v2';
+    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, warning);
+    assert.equal((await sendPut(clean.revision, editedNodes, clean.edges, lock)).status, 200);
+    const latest = await read();
+    const lookupNodes = structuredClone(latest.nodes);
+    Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
+    assert.equal((await sendPut(clean.revision, lookupNodes, latest.edges, lock)).status, 409);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, lock)).status, 200);
+    const afterLookup = await read();
+    const nodeData = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
+    if (editKind === 'consumed-text') assert.equal(nodeData.stale, true);
+    else {
+      assert.equal(nodeData.stale, false);
+      await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs);
+    }
   });
 }
 

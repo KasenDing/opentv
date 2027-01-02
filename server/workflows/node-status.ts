@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
-import { normalizeImageMode, resolveCanvasVideoMode } from '../../shared/node-validation.ts';
+import { getOrderedIncomingEntries, normalizeImageMode, resolveCanvasVideoMode, upstreamTextParts } from '../../shared/node-validation.ts';
 import type { AspectRatio, CanvasDocument, CanvasNode, CanvasNodeData, NodeStatus, WorkflowJob } from '../../shared/types.ts';
 
 export const transientExecutionKeys = new Set([
@@ -53,8 +53,6 @@ function normalizePresets(value: unknown): unknown {
   return value === null ? undefined : value;
 }
 
-const textSourceTypes = new Set(['text', 'script', 'director']);
-
 function trimmedString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -92,7 +90,11 @@ function pickKeys(
   return copy;
 }
 
-function pickEvidenceFields(node: CanvasNode, kind: 'prompt-self' | 'prompt-anc' | 'image-self' | 'image-anc'): Record<string, unknown> {
+function pickEvidenceFields(
+  node: CanvasNode,
+  kind: 'prompt-self' | 'image-self' | 'image-anc',
+  resolvedMode?: string,
+): Record<string, unknown> {
   const { data } = node;
   const copy: Record<string, unknown> = {};
   if (kind === 'prompt-self') {
@@ -100,13 +102,6 @@ function pickEvidenceFields(node: CanvasNode, kind: 'prompt-self' | 'prompt-anc'
     if (prompt !== undefined) copy.prompt = prompt;
     const presets = normalizePresets(data.presets);
     if (presets !== undefined) copy.presets = presets;
-  } else if (kind === 'prompt-anc') {
-    if (!textSourceTypes.has(node.type)) return copy;
-    for (const key of ['prompt', 'outputText', 'storyIdea'] as const) {
-      const val = trimmedString(data[key]);
-      if (val !== undefined) copy[key] = val;
-    }
-    if (Array.isArray(data.scriptShots) && data.scriptShots.length > 0) copy.scriptShots = data.scriptShots;
   } else if (kind === 'image-self') {
     for (const key of ['inputAssets', 'referenceLinks'] as const) {
       const val = data[key];
@@ -114,6 +109,7 @@ function pickEvidenceFields(node: CanvasNode, kind: 'prompt-self' | 'prompt-anc'
     }
     if (data.imageMask !== undefined && data.imageMask !== null) copy.imageMask = data.imageMask;
     if (data.imageExpand !== undefined && data.imageExpand !== null) copy.imageExpand = data.imageExpand;
+    if (node.type === 'video' && resolvedMode !== undefined) copy.mode = resolvedMode;
   } else {
     for (const key of ['outputAssets', 'inputAssets'] as const) {
       const val = data[key];
@@ -200,8 +196,6 @@ export function createExecutionDigestIndex(
   let parentsByTarget: Map<string, string[]> | undefined;
   let incomingByTarget: Map<string, string[]> | undefined;
   let incomingEdgeObjsByTarget: Map<string, CanvasDocument['edges']> | undefined;
-  let promptParentsByTarget: Map<string, string[]> | undefined;
-  let promptIncomingByTarget: Map<string, string[]> | undefined;
   const empty: string[] = [];
   const emptyEdges: CanvasDocument['edges'] = [];
 
@@ -209,10 +203,8 @@ export function createExecutionDigestIndex(
     if (byId) return;
     byId = new Map(canvas.nodes.map(node => [node.id, node]));
     const parentSets = new Map<string, Set<string>>();
-    const promptParentSets = new Map<string, Set<string>>();
     incomingByTarget = new Map();
     incomingEdgeObjsByTarget = new Map();
-    promptIncomingByTarget = new Map();
     for (const edge of canvas.edges) {
       let parents = parentSets.get(edge.target);
       if (!parents) { parents = new Set(); parentSets.set(edge.target, parents); }
@@ -224,22 +216,30 @@ export function createExecutionDigestIndex(
       let edgeObjs = incomingEdgeObjsByTarget.get(edge.target);
       if (!edgeObjs) { edgeObjs = []; incomingEdgeObjsByTarget.set(edge.target, edgeObjs); }
       edgeObjs.push(edge);
-      const src = byId.get(edge.source);
-      if (!src || textSourceTypes.has(src.type)) {
-        let pParents = promptParentSets.get(edge.target);
-        if (!pParents) { pParents = new Set(); promptParentSets.set(edge.target, pParents); }
-        pParents.add(edge.source);
-        let pInc = promptIncomingByTarget.get(edge.target);
-        if (!pInc) { pInc = []; promptIncomingByTarget.set(edge.target, pInc); }
-        pInc.push(edgeJson);
-      }
     }
     parentsByTarget = new Map();
     for (const [target, set] of parentSets) parentsByTarget.set(target, [...set].sort());
     for (const list of incomingByTarget.values()) list.sort();
-    promptParentsByTarget = new Map();
-    for (const [target, set] of promptParentSets) promptParentsByTarget.set(target, [...set].sort());
-    for (const list of promptIncomingByTarget.values()) list.sort();
+  };
+
+  const localPromptCanvas = (node: CanvasNode): CanvasDocument => {
+    const edges: CanvasDocument['edges'] = [];
+    const nodes: CanvasNode[] = [node];
+    const seenNodes = new Set<string>([node.id]);
+    for (const edge of incomingEdgeObjsByTarget!.get(node.id) ?? emptyEdges) {
+      edges.push(edge);
+      const src = byId!.get(edge.source);
+      if (!src) continue;
+      if (!seenNodes.has(src.id)) { seenNodes.add(src.id); nodes.push(src); }
+      if (node.type === 'image' && src.type === 'script' && src.id !== node.id) {
+        for (const sEdge of incomingEdgeObjsByTarget!.get(src.id) ?? emptyEdges) {
+          edges.push(sEdge);
+          const gp = byId!.get(sEdge.source);
+          if (gp && !seenNodes.has(gp.id)) { seenNodes.add(gp.id); nodes.push(gp); }
+        }
+      }
+    }
+    return { ...canvas, nodes, edges };
   };
 
   const resolvedMode = (node: CanvasNode): string | undefined => {
@@ -459,13 +459,10 @@ export function createExecutionDigestIndex(
   };
   const selfJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickKeys(n, selfInputKeys, projectAspectRatio, resolvedMode(n)))));
   const ancJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickKeys(n, ancestorInputKeys, projectAspectRatio, resolvedMode(n)))));
-  const promptSelfJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'prompt-self'))));
-  const promptAncJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'prompt-anc'))));
-  const imageSelfJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'image-self'))));
+  const imageSelfJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'image-self', resolvedMode(n)))));
   const imageAncJson = cachedJson(new Map(), n => JSON.stringify(canonicalize(pickEvidenceFields(n, 'image-anc'))));
 
   const fullDigest = makeGraphDigest(selfJson, ancJson, () => parentsByTarget!, () => incomingByTarget!);
-  const promptDigest = makeGraphDigest(promptSelfJson, promptAncJson, () => promptParentsByTarget!, () => promptIncomingByTarget!);
   const imageDigest = makeGraphDigest(imageSelfJson, imageAncJson, () => parentsByTarget!, () => incomingByTarget!);
 
   return {
@@ -477,9 +474,14 @@ export function createExecutionDigestIndex(
       const ratio = trimmedString(node.data.aspectRatio) as AspectRatio | undefined;
       const resolvedRatio = node.type === 'image' ? imageAspectRatio(ratio, projectAspectRatio)
         : node.type === 'video' ? ratio ?? projectAspectRatio ?? '9:16' : '';
-      const prompt = promptDigest(nodeId);
+      const localCanvas = localPromptCanvas(node);
+      const parts = upstreamTextParts(
+        getOrderedIncomingEntries(localCanvas, nodeId, node.type),
+        undefined, node.type, localCanvas,
+      );
+      const prompt = sha256(JSON.stringify(canonicalize([pickEvidenceFields(node, 'prompt-self'), parts])));
       const image = node.type === 'video' ? imageDigest(nodeId) : '';
-      if (prompt === undefined || image === undefined) return undefined;
+      if (image === undefined) return undefined;
       return { full, aspect: sha256(resolvedRatio), prompt, image };
     },
   };
