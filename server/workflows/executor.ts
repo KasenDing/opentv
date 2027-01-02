@@ -871,48 +871,26 @@ export class WorkflowExecutor {
   }
 
   private async propagateDownstreamStale(
-    projectId: string,
-    canvas: CanvasDocument,
-    sourceNodeId: string,
-    reason: string,
-    revision = new ExecutionRevision(),
-    runId?: string,
+    projectId: string, canvas: CanvasDocument, sourceNodeId: string, reason: string,
+    revision = new ExecutionRevision(), runId?: string, beforeCanvas?: CanvasDocument,
   ): Promise<{ canvas: CanvasDocument; staleIds: string[] }> {
-    const preview = markDownstreamStale(
-      canvas.nodes,
-      canvas.edges,
-      [sourceNodeId],
-      reason,
-    );
-    if (preview.staleIds.length === 0) {
-      return { canvas, staleIds: [] };
-    }
-
+    const preview = markDownstreamStale(canvas.nodes, canvas.edges, [sourceNodeId], reason);
+    if (preview.staleIds.length === 0) return { canvas, staleIds: [] };
+    const projectAspectRatio = beforeCanvas ? (await this.store.getProject(projectId)).aspectRatio : undefined;
     const { canvas: updatedCanvas, meta: staleIds } = await this.withCanvasWriteQueue(
-      projectId,
-      canvas.id,
-      async () => {
+      projectId, canvas.id, async () => {
         let beforeRev: string | undefined;
         let markedIds: string[] = [];
         const result = await revision.write(expectedRevision =>
-          this.store.mutateCanvas(
-            projectId,
-            canvas.id,
-            (latestCanvas) => {
-              beforeRev = latestCanvas.revision;
-              const marked = markDownstreamStale(
-                latestCanvas.nodes,
-                latestCanvas.edges,
-                [sourceNodeId],
-                reason,
-              );
-              markedIds = marked.staleIds;
-              return {
-                patch: marked.staleIds.length > 0 ? { nodes: tagServerPropagatedStale(latestCanvas.nodes, marked) } : {},
-                meta: marked.staleIds,
-              };
-            },
-            {
+          this.store.mutateCanvas(projectId, canvas.id, (latestCanvas) => {
+            beforeRev = latestCanvas.revision;
+            const marked = markDownstreamStale(latestCanvas.nodes, latestCanvas.edges, [sourceNodeId], reason);
+            markedIds = marked.staleIds;
+            return {
+              patch: marked.staleIds.length > 0 ? { nodes: tagServerPropagatedStale(latestCanvas.nodes, marked, beforeCanvas, projectAspectRatio) } : {},
+              meta: marked.staleIds,
+            };
+          }, {
               expectedRevision,
               onCanvasCommit: (committed) => {
                 if (markedIds.length > 0) {
@@ -1691,7 +1669,7 @@ export class WorkflowExecutor {
       canvas = await this.setNodeStatus(projectId, canvasId, nodeId,
         recovery.historyOnly ? existing => existing.data.status ?? 'idle' : 'completed',
         existing => restoredVideoPatch(existing.data, order, outputAssets, outputMetadataSource, recovery), undefined, revision);
-      if (!recovery.historyOnly) canvas = (await this.propagateDownstreamStale(projectId, canvas, nodeId, '上游视频已更新', revision)).canvas;
+      if (!recovery.historyOnly) canvas = (await this.propagateDownstreamStale(projectId, canvas, nodeId, '上游视频已更新', revision, undefined, current)).canvas;
       emitEvent({ type: 'canvas:updated', projectId, canvasId, payload: { canvas } });
     }
     const saved = deliveredVideoTake(canvas, order, this.store.mediaBatches);
@@ -3110,7 +3088,7 @@ export class WorkflowExecutor {
       nodeId,
       { activeTakeIndex: takeIndex },
     );
-    let ignoredStaleSeq = false;
+    let ignoredStaleSeq = false, beforeCanvas: CanvasDocument | undefined;
     const { canvas: updatedCanvas, meta: updatedNode } = await this.store.mutateCanvas<CanvasNode>(
       projectId,
       canvas.id,
@@ -3174,6 +3152,7 @@ export class WorkflowExecutor {
           reconcileAudioNodeModelUpdate(existing.data, dataPatch, models);
         }
         const nextNode = { ...existing, data: { ...existing.data, ...dataPatch } };
+        beforeCanvas = current;
         return {
           patch: { nodes: current.nodes.map(node => node.id === nodeId ? nextNode : node) },
           meta: nextNode,
@@ -3185,13 +3164,8 @@ export class WorkflowExecutor {
       return { node: updatedNode, canvas: updatedCanvas, ignored: true };
     }
     const nodeLabel = updatedNode.data.label || updatedNode.type;
-    const stalePropagated = await this.propagateDownstreamStale(
-      projectId,
-      updatedCanvas,
-      nodeId,
-      `上游节点「${nodeLabel}」已切换至版本 v${takeIndex + 1}`,
-      new ExecutionRevision(updatedCanvas.revision),
-    );
+    const stalePropagated = await this.propagateDownstreamStale(projectId, updatedCanvas, nodeId,
+      `上游节点「${nodeLabel}」已切换至版本 v${takeIndex + 1}`, new ExecutionRevision(updatedCanvas.revision), undefined, beforeCanvas);
     const nextCanvas = stalePropagated.canvas;
     const nextNode = nextCanvas.nodes.find((n) => n.id === nodeId) ?? updatedNode;
     emitEvent({

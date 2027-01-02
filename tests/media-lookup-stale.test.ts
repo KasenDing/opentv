@@ -826,101 +826,43 @@ for (const kind of ['image', 'video'] as const) {
     assert.match(afterGen.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0].prompt, /watercolor wash/);
 
     // Unlock the style without regenerating (clean snapshot now mismatches take0.prompt).
-    await f.store.updateCanvas(projectId, canvasId, {
-      consistencyLock: { locked: false, characterIds: [], stylePrompt: 'watercolor wash' },
-    });
-    const clean = await read();
-    assert.equal(clean.nodes.find((n) => n.id === nodeId)!.data.stale, false);
-
-    // Edit prompt (stamping staleCleanDigest from the unlocked clean snapshot), revert prompt, and save.
+    await f.store.updateCanvas(projectId, canvasId, { consistencyLock: { locked: false, characterIds: [], stylePrompt: 'watercolor wash' } });
+    const clean = await read(); assert.equal(clean.nodes.find((n) => n.id === nodeId)!.data.stale, false);
     const editedNodes = structuredClone(clean.nodes);
-    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, {
-      prompt: 'edited',
-      ...warning,
-    });
-    const editRes = await f.app.request(url, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ expectedRevision: clean.revision, nodes: editedNodes, edges: clean.edges }),
-    });
+    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, { prompt: 'edited', ...warning });
+    const editRes = await f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: clean.revision, nodes: editedNodes, edges: clean.edges }) });
     assert.equal(editRes.status, 200, await editRes.text());
-    const edited = await read();
-    assert.equal(typeof edited.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, 'string');
-
+    const edited = await read(); assert.equal(typeof edited.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, 'string');
     const revertedNodes = structuredClone(edited.nodes);
     revertedNodes.find((n) => n.id === nodeId)!.data.prompt = clean.nodes.find((n) => n.id === nodeId)!.data.prompt;
-    const revertRes = await f.app.request(url, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ expectedRevision: edited.revision, nodes: revertedNodes, edges: edited.edges }),
-    });
+    const revertRes = await f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: edited.revision, nodes: revertedNodes, edges: edited.edges }) });
     assert.equal(revertRes.status, 200, await revertRes.text());
-    const latest = await read();
-    assert.equal(latest.nodes.find((n) => n.id === nodeId)!.data.stale, true);
-
-    // Older client restores clean unlocked snapshot without historyRestore.
-    const undoPut = await f.app.request(url, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }),
-    });
+    const latest = await read(); assert.equal(latest.nodes.find((n) => n.id === nodeId)!.data.stale, true);
+    const undoPut = await f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: latest.revision, nodes: clean.nodes, edges: clean.edges }) });
     assert.equal(undoPut.status, 200, await undoPut.text());
-    const afterUndo = await read();
-    const undone = afterUndo.nodes.find((n) => n.id === nodeId)!;
-    assert.equal(undone.data.stale, false);
-    assert.equal(undone.data.staleCleanDigest, undefined);
-
+    const afterUndo = await read(); const undone = afterUndo.nodes.find((n) => n.id === nodeId)!;
+    assert.equal(undone.data.stale, false); assert.equal(undone.data.staleCleanDigest, undefined);
     await runStale(t, f, afterUndo);
-
     const finalMedia = (await read()).nodes.find((n) => n.id === nodeId)!;
-    assert.equal(f.keys().length, 1);
-    assert.equal(finalMedia.data.activeTakeIndex, 0);
-    assert.equal(finalMedia.data.takeHistory?.length, 1);
+    assert.equal(f.keys().length, 1); assert.equal(finalMedia.data.activeTakeIndex, 0); assert.equal(finalMedia.data.takeHistory?.length, 1);
     assert.deepEqual(finalMedia.data.outputAssets, clean.nodes.find((n) => n.id === nodeId)!.data.takeHistory![0].outputAssets);
   });
 
   test(`${kind} legacy Undo after one-off prompt and aspectRatio overrides preserves take 0 and submits 0 requests`, async (t) => {
-    const f = await setup(t, kind, 1);
-    const [projectId, canvasId, nodeId] = f.args;
-    const url = f.url.split('/nodes/')[0];
-    const read = () => f.store.getCanvas(projectId, canvasId);
-
-    const start = await read();
-    start.nodes.find((n) => n.id === nodeId)!.data.aspectRatio = '16:9';
+    const f = await setup(t, kind, 1); const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0]; const read = () => f.store.getCanvas(projectId, canvasId);
+    const start = await read(); start.nodes.find((n) => n.id === nodeId)!.data.aspectRatio = '16:9';
     await f.store.updateCanvas(projectId, canvasId, { nodes: start.nodes });
-
-    // Generate take 0 with one-off prompt and aspectRatio overrides while node.data stays original.
-    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ prompt: 'override-prompt', aspectRatio: '1:1' }),
-    });
-    assert.equal(overrideRun.status, 200, await overrideRun.text());
-    assert.equal(f.keys().length, 1);
-
-    const clean = await read();
-    const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
-    assert.equal(cleanNode.data.prompt, 'original');
-    assert.equal(cleanNode.data.aspectRatio, '16:9');
-    assert.equal(cleanNode.data.takeHistory![0].prompt, 'override-prompt');
-    assert.equal(cleanNode.data.takeHistory![0].aspectRatio, '1:1');
-    assert.equal(cleanNode.data.stale, false);
-
-    // Edit prompt & aspectRatio, revert back to original, and save.
+    const overrideRun = await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt', aspectRatio: '1:1' }) });
+    assert.equal(overrideRun.status, 200, await overrideRun.text()); assert.equal(f.keys().length, 1);
+    const clean = await read(); const cleanNode = clean.nodes.find((n) => n.id === nodeId)!;
+    assert.equal(cleanNode.data.prompt, 'original'); assert.equal(cleanNode.data.aspectRatio, '16:9');
+    assert.equal(cleanNode.data.takeHistory![0].prompt, 'override-prompt'); assert.equal(cleanNode.data.takeHistory![0].aspectRatio, '1:1'); assert.equal(cleanNode.data.stale, false);
     const editedNodes = structuredClone(clean.nodes);
-    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, {
-      prompt: 'edited',
-      aspectRatio: '9:16',
-      ...warning,
-    });
-    const editRes = await f.app.request(url, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ expectedRevision: clean.revision, nodes: editedNodes, edges: clean.edges }),
-    });
+    Object.assign(editedNodes.find((n) => n.id === nodeId)!.data, { prompt: 'edited', aspectRatio: '9:16', ...warning });
+    const editRes = await f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: clean.revision, nodes: editedNodes, edges: clean.edges }) });
     assert.equal(editRes.status, 200, await editRes.text());
-    const edited = await read();
-    assert.equal(typeof edited.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, 'string');
+    const edited = await read(); assert.equal(typeof edited.nodes.find((n) => n.id === nodeId)!.data.staleCleanDigest, 'string');
 
     const revertedNodes = structuredClone(edited.nodes);
     Object.assign(revertedNodes.find((n) => n.id === nodeId)!.data, {
@@ -1288,6 +1230,18 @@ test('executionInputDigest ignores edge presentation fields, tracks wiring, and 
   assert.equal(matchesStaleCleanEvidence(formatStaleCleanDigest(vConnBase), vConnT2v)?.imageInputs, true);
   assert.equal(vConnWithText.image, vConnBase.image);
   assert.notEqual(vConnImgB.image, vConnBase.image);
+  // tagServerPropagatedStale records beforeCanvas evidence and rejects client-spoofed digests.
+  const { stampStaleCleanDigests, tagServerPropagatedStale } = await import('../server/workflows/node-status.ts');
+  const beforeDoc = doc(vConnEdges, [imgSrc, { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } }]);
+  const afterDoc = doc(vConnEdges, [imgSrcB, { ...vOmit, data: { ...vOmit.data, mode: 'image-to-video' } }]);
+  const marked = { nodes: afterDoc.nodes.map((n) => n.id === 'v' ? { ...n, data: { ...n.data, stale: true } } : n), staleIds: ['v'] };
+  const tagged = tagServerPropagatedStale(afterDoc.nodes, marked, beforeDoc);
+  const stamped = stampStaleCleanDigests(afterDoc, { ...afterDoc, nodes: tagged }, undefined, true);
+  const stampedDigest = stamped.find((n) => n.id === 'v')!.data.staleCleanDigest!;
+  assert.equal(matchesStaleCleanEvidence(stampedDigest, vConnBase), null);
+  assert.equal(matchesStaleCleanEvidence(stampedDigest, vConnImgB)?.imageInputs, true);
+  const spoofedNodes = marked.nodes.map((n) => n.id === 'v' ? { ...n, data: { ...n.data, staleCleanDigest: '' } } : n);
+  assert.equal(stampStaleCleanDigests(afterDoc, { ...afterDoc, nodes: spoofedNodes }, undefined, true).find((n) => n.id === 'v')!.data.staleCleanDigest, undefined);
   // Prompt evidence follows canvas.nodes order for images and compares final joined '\n\n' text.
   const tA = { ...t1, id: 'tA', data: { ...t1.data, prompt: 'A' } };
   const tB = { ...t1, id: 'tB', data: { ...t1.data, prompt: 'B' } };
@@ -1488,6 +1442,36 @@ for (const edit of ['combine', 'copy', 'blank', 'change-image'] as const) {
     assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, unlocked)).status, 200);
     const afterLookup = await read(); const data = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
     if (edit === 'change-image') assert.equal(data.stale, true); else { assert.equal(data.stale, false); assert.equal(data.staleCleanDigest, undefined); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
+  });
+}
+
+for (const setupMode of ['override', 'unlocked-ref'] as const) for (const action of ['switch-and-back', 'reselect', 'switch-keep'] as const) {
+  test(`upstream image take ${action} (${setupMode}) handles downstream stale accurately`, async (t) => {
+    const { mkdirSync, writeFileSync } = await import('node:fs'); const path = await import('node:path');
+    const { VALID_PNG_BUFFER } = await import('./fixtures/media.ts');
+    const f = await setup(t, 'video', 2); const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0]; const read = () => f.store.getCanvas(projectId, canvasId);
+    const sendPut = (rev: string | undefined, nodes: CanvasDocument['nodes'], edges: CanvasDocument['edges'], consistencyLock?: CanvasDocument['consistencyLock']) =>
+      f.app.request(url, { method: 'PUT', headers, body: JSON.stringify({ expectedRevision: rev, nodes, edges, ...(consistencyLock ? { consistencyLock } : {}) }) });
+    mkdirSync(path.join(f.project.rootDir, 'assets'), { recursive: true });
+    for (const file of ['u0.png', 'u1.png', 'char.png']) writeFileSync(path.join(f.project.rootDir, 'assets', file), VALID_PNG_BUFFER);
+    const imgAsset = (id: string, name: string) => ({ id, kind: 'image' as const, name, relativePath: `assets/${name}`, mimeType: 'image/png', createdAt: '2026-01-01T00:00:00.000Z' });
+    const makeTake = (id: string, name: string) => ({ id, createdAt: '2026-01-01T00:00:00.000Z', outputAssets: [imgAsset(id, name)], prompt: id, modelId: 'opendesign:nano-banana-3', providerId: 'opendesign-account' });
+    const upNode: CanvasNode = { id: 'up', type: 'image', position: { x: 0, y: 0 }, data: { nodeType: 'image', label: 'Up', status: 'completed', activeTakeIndex: 1, outputAssets: [imgAsset('u1', 'u1.png')], takeHistory: [makeTake('u0', 'u0.png'), makeTake('u1', 'u1.png')] } };
+    const init = await read(); init.nodes[0].data.mode = 'reference-to-video';
+    const locked = { locked: true, characterIds: ['hero'] }; const unlocked = { locked: false, characterIds: ['hero'] };
+    if (setupMode === 'unlocked-ref') await f.store.updateProject(projectId, { entities: [{ id: 'hero', kind: 'character', name: 'Hero', description: '', visualPrompt: 'red coat', refAssetPath: 'assets/char.png' }] });
+    await f.store.updateCanvas(projectId, canvasId, { nodes: [...init.nodes, upNode], edges: [{ id: 'ui', source: 'up', target: nodeId }], ...(setupMode === 'unlocked-ref' ? { consistencyLock: locked } : {}) });
+    const runRes = setupMode === 'override' ? await f.app.request(`${url}/nodes/${nodeId}/run?wait=1`, { method: 'POST', headers, body: JSON.stringify({ prompt: 'override-prompt' }) }) : await f.submit();
+    assert.equal(runRes.status, 200); assert.equal(f.keys().length, 2);
+    if (setupMode === 'unlocked-ref') await f.store.updateCanvas(projectId, canvasId, { consistencyLock: unlocked });
+    const originalOutputs = (await read()).nodes.find((n) => n.id === nodeId)!.data.takeHistory![1].outputAssets;
+    if (action === 'switch-and-back') { await f.studio.executor.selectNodeTake(projectId, canvasId, 'up', 0); await f.studio.executor.selectNodeTake(projectId, canvasId, 'up', 1); }
+    else await f.studio.executor.selectNodeTake(projectId, canvasId, 'up', action === 'reselect' ? 1 : 0);
+    const latest = await read(); const lookupNodes = structuredClone(latest.nodes); Object.assign(lookupNodes.find((n) => n.id === nodeId)!.data, cleared);
+    assert.equal((await sendPut(latest.revision, lookupNodes, latest.edges, setupMode === 'unlocked-ref' ? unlocked : undefined)).status, 200);
+    const afterLookup = await read(); const data = afterLookup.nodes.find((n) => n.id === nodeId)!.data;
+    if (action === 'switch-keep') assert.equal(data.stale, true); else { assert.equal(data.stale, false); assert.equal(data.staleCleanDigest, undefined); await assertBatchUnchanged(t, f, nodeId, read, afterLookup, originalOutputs); }
   });
 }
 

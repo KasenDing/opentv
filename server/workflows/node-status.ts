@@ -484,19 +484,27 @@ export function executionInputDigest(
   return createExecutionDigestIndex(canvas, projectAspectRatio).digest(nodeId);
 }
 
+const serverPropagatedNodes = new WeakSet<CanvasNode>();
+
 export function tagServerPropagatedStale(
   existingNodes: CanvasNode[],
   marked: { nodes: CanvasNode[]; staleIds: string[] },
+  beforeCanvas?: CanvasDocument,
+  projectAspectRatio?: AspectRatio,
 ): CanvasNode[] {
   if (!marked.staleIds.length) return marked.nodes;
   const staleIds = new Set(marked.staleIds);
   const existingById = new Map(existingNodes.map(node => [node.id, node]));
+  const beforeIndex = beforeCanvas ? createExecutionDigestIndex(beforeCanvas, projectAspectRatio) : undefined;
   let changed = false;
   const nodes = marked.nodes.map((node) => {
     if (!staleIds.has(node.id) || (node.type !== 'image' && node.type !== 'video') || !node.data.stale) return node;
     if (existingById.get(node.id)?.data.stale) return node;
+    const beforeEv = beforeIndex?.evidence(node.id);
+    const tagged = { ...node, data: { ...node.data, staleCleanDigest: beforeEv ? formatStaleCleanDigest(beforeEv) : '' } };
+    serverPropagatedNodes.add(tagged);
     changed = true;
-    return { ...node, data: { ...node.data, staleCleanDigest: '' } };
+    return tagged;
   });
   return changed ? nodes : marked.nodes;
 }
@@ -525,8 +533,8 @@ export function stampStaleCleanDigests(
     if (!prev) {
       if (typeof currentDigest === 'string') nextDigest = currentDigest;
     } else if (!prev.data.stale && (prev.data.status === 'completed' || prev.data.status === 'error')) {
-      if (currentDigest === '') {
-        nextDigest = '';
+      if (serverPropagatedNodes.has(node) && typeof currentDigest === 'string') {
+        nextDigest = currentDigest;
       } else {
         const prevEv = existingIndex!.evidence(node.id);
         const updatedEv = updatedIndex!.evidence(node.id);
